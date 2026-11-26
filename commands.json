@@ -1,0 +1,422 @@
+{
+  "commands": [
+    {
+      "name": "email.mail.state",
+      "summary": "读取账号与同步状态",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.list",
+      "summary": "按账号与文件夹列出邮件摘要",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.search",
+      "summary": "搜索邮件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.message",
+      "summary": "读取单封元数据",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.body",
+      "summary": "读取单封正文视图",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.folders",
+      "summary": "从服务器枚举文件夹",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.sync",
+      "summary": "同步邮件标题",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.bodies.plan",
+      "summary": "统计待同步正文数量",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.bodies.sync",
+      "summary": "启动正文同步",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.bodies.cancel",
+      "summary": "取消正文同步",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.cache.stats",
+      "summary": "统计正文缓存占用",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.cache.clear",
+      "summary": "清理正文缓存",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.markRead",
+      "summary": "标记已读/未读",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.markFlagged",
+      "summary": "标记星标",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.move",
+      "summary": "移动邮件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.delete",
+      "summary": "删除邮件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.attachment.saveTo",
+      "summary": "另存附件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.attachment.export",
+      "summary": "导出附件到插件临时区",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.attachment.preview",
+      "summary": "预览位图附件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.inlineImage.saveTo",
+      "summary": "另存正文内嵌图片",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.remoteImage.saveTo",
+      "summary": "另存已加载的远程图片",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.tempImage.write",
+      "summary": "写入写信内嵌图片",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.tempImage.clear",
+      "summary": "清理写信临时图片",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.send",
+      "summary": "发送邮件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.remoteImages.load",
+      "summary": "按需加载远程图片",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.account.save",
+      "summary": "保存邮件账号",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.account.remove",
+      "summary": "删除邮件账号",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.account.test",
+      "summary": "测试邮件账号连接",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.mail.secrets.status",
+      "summary": "读取密钥服务状态",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.contacts.list",
+      "summary": "列出联系人",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.contacts.search",
+      "summary": "搜索联系人",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.contacts.save",
+      "summary": "保存联系人",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.contacts.delete",
+      "summary": "删除联系人",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.contacts.touch",
+      "summary": "更新联系人最近使用时间",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.drafts.save",
+      "summary": "保存草稿",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.drafts.list",
+      "summary": "列出草稿",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.drafts.get",
+      "summary": "读取草稿",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.drafts.delete",
+      "summary": "删除草稿",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    }
+  ]
+}

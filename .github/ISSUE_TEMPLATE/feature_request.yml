@@ -1,0 +1,29 @@
+name: 功能建议
+description: 提出新功能或改进建议
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先搜索是否已有相同建议。请说明使用场景，而不只是功能名称。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景
+      description: 你遇到什么问题？现有功能为什么不够用？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 你希望它如何工作？
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 备选方案
+      description: 你考虑过的其他做法，或现有的临时解决办法
+    validations:
+      required: false

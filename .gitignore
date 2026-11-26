@@ -1,0 +1,6 @@
+node_modules/
+dist/
+release/
+*.tsbuildinfo
+.pnpm-store/
+.DS_Store

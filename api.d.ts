@@ -1,0 +1,42 @@
+export interface PluginApi {
+  commands: {
+    "email.mail.state": { input: Record<string, never>; output: unknown };
+    "email.mail.list": { input: Record<string, never>; output: unknown };
+    "email.mail.search": { input: Record<string, never>; output: unknown };
+    "email.mail.message": { input: Record<string, never>; output: unknown };
+    "email.mail.body": { input: Record<string, never>; output: unknown };
+    "email.mail.folders": { input: Record<string, never>; output: unknown };
+    "email.mail.sync": { input: Record<string, never>; output: unknown };
+    "email.mail.bodies.plan": { input: Record<string, never>; output: unknown };
+    "email.mail.bodies.sync": { input: Record<string, never>; output: unknown };
+    "email.mail.bodies.cancel": { input: Record<string, never>; output: unknown };
+    "email.mail.cache.stats": { input: Record<string, never>; output: unknown };
+    "email.mail.cache.clear": { input: Record<string, never>; output: unknown };
+    "email.mail.markRead": { input: Record<string, never>; output: unknown };
+    "email.mail.markFlagged": { input: Record<string, never>; output: unknown };
+    "email.mail.move": { input: Record<string, never>; output: unknown };
+    "email.mail.delete": { input: Record<string, never>; output: unknown };
+    "email.mail.attachment.saveTo": { input: Record<string, never>; output: unknown };
+    "email.mail.attachment.export": { input: Record<string, never>; output: unknown };
+    "email.mail.attachment.preview": { input: Record<string, never>; output: unknown };
+    "email.mail.inlineImage.saveTo": { input: Record<string, never>; output: unknown };
+    "email.mail.remoteImage.saveTo": { input: Record<string, never>; output: unknown };
+    "email.mail.tempImage.write": { input: Record<string, never>; output: unknown };
+    "email.mail.tempImage.clear": { input: Record<string, never>; output: unknown };
+    "email.mail.send": { input: Record<string, never>; output: unknown };
+    "email.mail.remoteImages.load": { input: Record<string, never>; output: unknown };
+    "email.mail.account.save": { input: Record<string, never>; output: unknown };
+    "email.mail.account.remove": { input: Record<string, never>; output: unknown };
+    "email.mail.account.test": { input: Record<string, never>; output: unknown };
+    "email.mail.secrets.status": { input: Record<string, never>; output: unknown };
+    "email.contacts.list": { input: Record<string, never>; output: unknown };
+    "email.contacts.search": { input: Record<string, never>; output: unknown };
+    "email.contacts.save": { input: Record<string, never>; output: unknown };
+    "email.contacts.delete": { input: Record<string, never>; output: unknown };
+    "email.contacts.touch": { input: Record<string, never>; output: unknown };
+    "email.drafts.save": { input: Record<string, never>; output: unknown };
+    "email.drafts.list": { input: Record<string, never>; output: unknown };
+    "email.drafts.get": { input: Record<string, never>; output: unknown };
+    "email.drafts.delete": { input: Record<string, never>; output: unknown };
+  };
+}

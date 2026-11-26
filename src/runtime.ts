@@ -1,0 +1,156 @@
+// ─── 激活期运行时 ───────────────────────────────────────────────────
+//
+// 宿主在 lifecycle.activate(scope) 时注入插件作用域；这里把引擎、存储、
+// 正文传输与页面 API 装配成一个实例。命令不持有实例：运行时是模块级
+// 单例，命令按需取用，停用时先摘除再收尾，避免后台任务写已关闭的库。
+//
+// 数据布局与旧插件一致（scope.dataDir / scope.tempDir 由宿主按插件 id
+// 分配），旧库、设置、密钥与临时文件可以直接沿用。
+
+import type { PluginScope } from '@work-studio/sdk'
+import { backfillLegacyBodyText } from './logic/body-backfill'
+import { MailEngine } from './logic/engine'
+import { EmailFiles } from './logic/files'
+import {
+  createEmailPageApi,
+  type EmailPageApi,
+} from './logic/page-api'
+import { BodyCache } from './logic/store/body-cache'
+import { LocalStore } from './logic/store/local-store'
+import { SqliteMailStore } from './logic/store/sqlite-store'
+import { EmailTransport } from './logic/transport'
+
+export interface EmailRuntime {
+  readonly api: EmailPageApi
+  readonly engine: MailEngine
+  readonly store: SqliteMailStore
+  readonly transport: EmailTransport
+  readonly files: EmailFiles
+  dispose(): Promise<void>
+}
+
+let active: EmailRuntime | null = null
+
+/** 命令入口：只有激活后才可用；停用期间一律拒绝。 */
+export function requireRuntime(): EmailRuntime {
+  if (!active) throw new Error('邮件插件尚未激活')
+  return active
+}
+
+/** 宿主激活插件：建实例并启动后台同步。重复激活先收尾旧实例。 */
+export async function activateEmailRuntime(
+  scope: PluginScope,
+): Promise<void> {
+  if (active) await deactivateEmailRuntime()
+  active = await createRuntime(scope)
+}
+
+/** 宿主停用插件：先摘除入口，再等引擎与 worker 收尾。 */
+export async function deactivateEmailRuntime(): Promise<void> {
+  const runtime = active
+  active = null
+  await runtime?.dispose()
+}
+
+async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
+  const store = new SqliteMailStore({ dataDir: scope.dataDir })
+  const local = new LocalStore(store)
+  // 正文缓存不按容量淘汰：磁盘占用随邮件增长，由删除账号/文件夹时清理。
+  const bodyCache = new BodyCache({ root: scope.dataDir })
+  store.attachBodyCache(bodyCache)
+
+  // 引擎与旧组合根使用同一套设置/密钥接口；scope 是同步内存视图，
+  // 这里包成异步签名，页面 API 无需知道宿主的实现方式。
+  const settings = {
+    get: async <T>(key: string, fallback: T): Promise<T> =>
+      scope.settings.get(key, fallback),
+    set: async (key: string, value: unknown): Promise<void> => {
+      scope.settings.set({ [key]: value })
+    },
+  }
+  const secrets = {
+    get: (key: string) => scope.secrets.get(key),
+    set: (key: string, value: string | null) => scope.secrets.set(key, value),
+    status: () => scope.secrets.availability(),
+  }
+
+  const engine = new MailEngine({
+    store,
+    dataDir: scope.dataDir,
+    settings,
+    secrets,
+    onSynced: (outcomes) => {
+      const refs = outcomes.flatMap((outcome) => outcome.refs)
+      if (refs.length > 0) {
+        // 事件绝不携带正文或凭证；页面收到后自行刷新状态与列表。
+        scope.events.emit('mail:new', { count: refs.length, refs })
+      }
+    },
+    onSyncState: (accountId, syncing) => {
+      scope.events.emit('mail:sync', { accountId, syncing })
+    },
+    onBodySyncProgress: (progress) => {
+      scope.events.emit('mail:bodies', progress)
+    },
+  })
+  const transport = new EmailTransport({
+    store,
+    bodyCache,
+    accounts: () => engine.enabledAccounts(),
+    account: (accountId) => engine.account(accountId),
+    connection: (accountId) => engine.connection(accountId),
+    log: (message) => engine.log(message),
+  })
+  // 用户手动同步正文时，engine 通过这个入口逐封下载并更新搜索索引。
+  engine.setBodyPrefetcher((ref) => transport.prefetch(ref))
+
+  const files = new EmailFiles({
+    tempDir: scope.tempDir,
+    resolveInput: (token) => scope.files.resolveInput(token),
+    resolveSave: (token) => scope.files.resolveSave(token),
+  })
+  const api = createEmailPageApi({
+    engine,
+    store,
+    local,
+    body: { payload: (ref) => transport.payloadOf(ref) },
+    bodyCache,
+    dataDir: scope.dataDir,
+    tempDir: scope.tempDir,
+    files,
+    settings,
+    secrets,
+    log: (message) => engine.log(message),
+  })
+
+  engine.start()
+  // 存储就绪后补旧缓存里只有 HTML 的正文；失败不影响插件启动。
+  void engine
+    .ready()
+    .then(() =>
+      backfillLegacyBodyText(store, bodyCache, (message) =>
+        engine.log(message),
+      ),
+    )
+    .catch((error: unknown) => {
+      engine.log(
+        `旧缓存正文回填失败：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    })
+
+  let disposed = false
+  return {
+    api,
+    engine,
+    store,
+    transport,
+    files,
+    async dispose(): Promise<void> {
+      if (disposed) return
+      disposed = true
+      await engine.dispose()
+    },
+  }
+}
