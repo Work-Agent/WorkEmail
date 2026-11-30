@@ -121,6 +121,15 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     settings,
     secrets,
     log: (message) => engine.log(message),
+    // 账号增删、文件夹枚举与手动同步后，页面和宿主侧栏需要重算计数。
+    notifyListChanged: (event) => {
+      scope.events.emit('mail:changed', event)
+    },
+    // 草稿增删与账号/文件夹变化无关，单独一个事件让页面只刷新草稿；
+    // 详情页保存草稿后主界面的草稿计数也能即时更新。
+    notifyDraftsChanged: () => {
+      scope.events.emit('mail:drafts', {})
+    },
   })
 
   engine.start()

@@ -12,6 +12,7 @@ import {
 } from 'react'
 import {
   ChevronDown,
+  CloudUpload,
   FilePlus2,
   Maximize2,
   Minimize2,
@@ -52,6 +53,8 @@ interface ComposePanelProps {
   onClose(): void
   onSend(latestSendHtml: string, latestDraftHtml: string): void
   onSaveDraft(latestHtml: string): void
+  /** 写入服务器草稿箱；与本地草稿相互独立。 */
+  onSaveRemoteDraft(latestHtml: string): void
   onDeleteDraft(): void
 }
 
@@ -66,6 +69,7 @@ export function ComposePanel({
   onClose,
   onSend,
   onSaveDraft,
+  onSaveRemoteDraft,
   onDeleteDraft,
 }: ComposePanelProps): JSX.Element {
   const fileInput = useRef<HTMLInputElement>(null)
@@ -414,7 +418,19 @@ export function ComposePanel({
           }
         >
           <Save size={14} />
-          {compose.draftId ? '更新草稿' : '保存草稿'}
+          {compose.draftId ? '更新本地草稿' : '保存本地草稿'}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          title="保存到服务器草稿箱"
+          onClick={() =>
+            onSaveRemoteDraft(editorRef.current?.getHTML() ?? compose.body)
+          }
+        >
+          <CloudUpload size={14} />
+          存云端草稿箱
         </button>
         {compose.draftId && (
           <button
@@ -424,7 +440,7 @@ export function ComposePanel({
             onClick={onDeleteDraft}
           >
             <Trash2 size={14} />
-            删除草稿
+            删除本地草稿
           </button>
         )}
         <span className="compose-hint">

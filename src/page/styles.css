@@ -1064,14 +1064,15 @@ select {
 
 .rail-count {
   flex: none;
-  min-width: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--biz-surface-2);
   color: var(--biz-text-muted);
   font-size: 10px;
   line-height: 16px;
   text-align: center;
+}
+
+/* 未读数加粗、总数保持普通字重；不再使用胶囊底色。 */
+.rail-count-unread {
+  font-weight: 700;
 }
 
 .rail-nav {
@@ -1703,6 +1704,13 @@ select {
 .contact-form .compose-label,
 .settings-form .compose-label {
   width: auto;
+}
+
+/* 必填标记：只做视觉提示，朗读顺序由输入框的 required 属性表达。 */
+.required-mark {
+  margin-left: 3px;
+  color: var(--biz-danger);
+  font-weight: 600;
 }
 
 .contact-note {

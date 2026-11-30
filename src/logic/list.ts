@@ -1,8 +1,8 @@
 // ─── 侧栏邮件资源树 ─────────────────────────────────────────────────
 //
 // 每个启用账号是一个树根（账号 · 收件箱），子节点是最近邮件。
-// 宿主一次取完整棵树，不做懒加载；列表只在 `mail:new` 事件后重算，
-// 正文同步进度与状态事件不会触发侧栏刷新。
+// 宿主一次取完整棵树，不做懒加载；新邮件、账号变更与手动同步都会
+// 触发侧栏重算，正文同步进度与状态事件不影响列表内容。
 
 import type {
   PluginResourceGroup,
@@ -36,8 +36,11 @@ export const emailResourceDefinition: ResourceGroupDefinition = {
     },
   ],
   empty: { icon: 'messages', text: '暂无邮件' },
-  // 只有新邮件到达会改变列表内容；同步进度、状态与正文事件不触发重算。
-  deps: [{ domain: 'email', resource: 'events', event: 'mail:new' }],
+  // 新邮件、账号增删与同步结果都可能改变列表内容或计数。
+  deps: [
+    { domain: 'email', resource: 'events', event: 'mail:new' },
+    { domain: 'email', resource: 'events', event: 'mail:changed' },
+  ],
 }
 
 /**
@@ -71,6 +74,8 @@ export function createEmailResourceGroup(
             const unread =
               folder?.unreadCount ??
               messages.filter((summary) => summary.unread).length
+            // 总数取服务器 STATUS；尚未校准时回退到本地已加载数量。
+            const total = Math.max(folder?.totalCount ?? 0, messages.length)
             const children: ResourceNode[] = messages.map((summary) => {
               const badge = summary.unread
                 ? '未读'
@@ -102,7 +107,7 @@ export function createEmailResourceGroup(
               type: 'dir',
               title: `${account.label || account.email} · 收件箱`,
               subtitle: account.email,
-              badge: unread > 0 ? `${unread} 未读` : `${children.length} 封`,
+              badge: unread > 0 ? `${unread}/${total}` : `${total} 封`,
               meta: {
                 accountId: account.id,
                 folder: 'INBOX',

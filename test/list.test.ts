@@ -16,6 +16,8 @@ function engineOf(options: {
   errors?: Set<string>
   logs?: string[]
   ready?: () => Promise<void>
+  /** 覆盖服务器 STATUS 计数，用于验证“本地只加载一部分”的显示。 */
+  counts?: { total: number; unread: number }
 }): MailEngine {
   const accounts = options.accounts ?? []
   const rowsOf = (accountId: string): MessageRow[] =>
@@ -41,8 +43,10 @@ function engineOf(options: {
           uidValidity: 100,
           uidNext: 100,
           lastSyncAt: 1,
-          totalCount: rows.length,
-          unreadCount: rows.filter((row) => row.unread).length,
+          totalCount: options.counts?.total ?? rows.length,
+          unreadCount:
+            options.counts?.unread ??
+            rows.filter((row) => row.unread).length,
         }
       },
     },
@@ -73,7 +77,7 @@ function providerOf(
   return group.source.provider
 }
 
-test('定义：资源组 id、document 类型、只订阅 mail:new', () => {
+test('定义：资源组 id、document 类型、订阅邮件与列表变更事件', () => {
   assert.equal(emailResourceDefinition.id, 'email')
   assert.equal(emailResourceDefinition.itemType, 'document')
   assert.equal(emailResourceDefinition.section, 'resources')
@@ -81,6 +85,7 @@ test('定义：资源组 id、document 类型、只订阅 mail:new', () => {
   assert.equal(emailResourceDefinition.actions[0]?.action, 'open')
   assert.deepEqual(emailResourceDefinition.deps, [
     { domain: 'email', resource: 'events', event: 'mail:new' },
+    { domain: 'email', resource: 'events', event: 'mail:changed' },
   ])
 })
 
@@ -130,7 +135,7 @@ test('每个账号一个收件箱根节点：未读计数、排序、meta.ref', 
   assert.equal(root.type, 'dir')
   assert.equal(root.title, '工作 · 收件箱')
   assert.equal(root.subtitle, 'me@example.com')
-  assert.equal(root.badge, '1 未读')
+  assert.equal(root.badge, '1/2')
   assert.deepEqual(
     root.children?.map((item) => item.title),
     ['(无主题)', '未读邮件'],
@@ -145,6 +150,20 @@ test('每个账号一个收件箱根节点：未读计数、排序、meta.ref', 
   assert.equal(first.meta?.['unread'], true)
   assert.equal(first.meta?.['hasAttachment'], true)
   assert.equal(root.children?.[0]?.badge, undefined)
+})
+
+test('总数取服务器 STATUS：本地只加载一部分也显示未读/总数', async () => {
+  const provider = providerOf(
+    createEmailResourceGroup(() =>
+      engineOf({
+        accounts: [accountOf()],
+        messages: new Map([['acc-1', [summaryOf({ flags: [] })]]]),
+        counts: { total: 1607, unread: 696 },
+      }),
+    ),
+  )
+  const roots = await provider({} as never)
+  assert.equal(roots[0]?.badge, '696/1607')
 })
 
 test('空收件箱保留账号节点，但节点不可点击', async () => {

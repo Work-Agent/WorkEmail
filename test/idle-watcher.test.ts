@@ -112,11 +112,13 @@ test('IDLE 监听断线后重连，并补报断线期间到达的邮件', async 
   second.exists = 9
   const clients = [first, second]
   const calls: string[] = []
+  const logs: string[] = []
   let created = 0
   const watcher = new IdleWatcher({
     account: accountOf(),
     password: 'secret',
     onNewMail: (accountId) => calls.push(accountId),
+    log: (message) => logs.push(message),
     createClient: () => {
       const client = clients[created]
       created += 1
@@ -138,6 +140,9 @@ test('IDLE 监听断线后重连，并补报断线期间到达的邮件', async 
   assert.equal(created, 2)
   assert.equal(second.openedFolder, 'INBOX')
   assert.deepEqual(calls, ['acc-1'])
+  // 断开时留下可定位原因的日志；fake 连接没有 stats/BYE 也要能降级记录。
+  assert.ok(logs.some((line) => line.includes('INBOX 监听连接已关闭')))
+  assert.ok(logs.some((line) => line.includes('准备重连')))
 })
 
 test('stop 后不再触发回调或重连', async (t) => {

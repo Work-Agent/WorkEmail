@@ -63,7 +63,7 @@ export function FolderRail({
           <button
             type="button"
             className="icon-btn rail-drafts"
-            title="草稿"
+            title="本地草稿"
             onClick={onDrafts}
           >
             <FileText size={15} />
@@ -106,25 +106,41 @@ export function FolderRail({
                 <div className="rail-account-state">已停用</div>
               )}
               <div className="rail-folders">
-                {list.map((folder) => (
-                  <button
-                    type="button"
-                    key={folder.name}
-                    className={`rail-folder${
-                      active && folder.name === selectedFolder ? ' active' : ''
-                    }`}
-                    title={folder.name}
-                    onClick={() => onSelectFolder(account.id, folder.name)}
-                  >
-                    {folderIcon(folder.name)}
-                    <span className="rail-folder-name">
-                      {displayFolderName(folder.name)}
-                    </span>
-                    {folder.unreadCount > 0 && (
-                      <span className="rail-count">{folder.unreadCount}</span>
-                    )}
-                  </button>
-                ))}
+                {list.map((folder) => {
+                  // 未读优先显示为「未读/总数」；没有未读时只显示总数。
+                  const total = Math.max(
+                    folder.totalCount,
+                    folder.unreadCount,
+                  )
+                  return (
+                    <button
+                      type="button"
+                      key={folder.name}
+                      className={`rail-folder${
+                        active && folder.name === selectedFolder ? ' active' : ''
+                      }`}
+                      title={folder.name}
+                      onClick={() => onSelectFolder(account.id, folder.name)}
+                    >
+                      {folderIcon(folder.name)}
+                      <span className="rail-folder-name">
+                        {displayFolderName(folder.name)}
+                      </span>
+                      {folder.unreadCount > 0 ? (
+                        <span className="rail-count">
+                          <strong className="rail-count-unread">
+                            {folder.unreadCount}
+                          </strong>
+                          /{total}
+                        </span>
+                      ) : (
+                        total > 0 && (
+                          <span className="rail-count">{total}</span>
+                        )
+                      )}
+                    </button>
+                  )
+                })}
                 {list.length === 0 && (
                   <div className="rail-folder muted">尚未同步文件夹</div>
                 )}

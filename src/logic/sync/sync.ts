@@ -38,7 +38,7 @@ export interface FolderSyncOptions {
 export interface FolderSyncResult {
   uidValidity: number
   uidNext: number
-  /** 本次新增或更新的行数。 */
+  /** 本次真正新增的邮件数；已有邮件的摘要更新不计入。 */
   added: number
   /** 索引中的总行数。 */
   total: number
@@ -250,13 +250,15 @@ export async function syncFolder(
         ).filter((message) => !knownUids.has(message.uid))
       }
     } else if (incrementalStartUid < uidNext) {
-      // UIDNEXT 之前没有新邮件；避免 `n:*` 在 n 越过最大值时回卷到最后一封。
+      // 上界必须写 UIDNEXT - 1，不能写 `n:*`：UID 会因删除而出现空洞，
+      // 起点可能越过服务器当前最大 UID；部分服务器会把越界的 `*` 回卷
+      // 成最后一封，导致已存在的邮件每轮被重复拉取并计为新增。
       fetched = await fetchSummaries(
         client,
         accountId,
         folder,
         uidValidity,
-        `${incrementalStartUid}:*`,
+        `${incrementalStartUid}:${uidNext - 1}`,
         true,
         existing,
       )
@@ -292,12 +294,14 @@ export async function syncFolder(
     const state = await store.getFolder(accountId, folder)
     const total = state?.totalCount ?? existing.length + refs.length
     log(
-      `同步完成：${folder} 新增/更新 ${fetched.length} 封，当前 ${total} 封`,
+      `同步完成：${folder} 新增 ${refs.length} 封，更新 ${
+        fetched.length - refs.length
+      } 封，当前 ${total} 封`,
     )
     return {
       uidValidity,
       uidNext,
-      added: fetched.length,
+      added: refs.length,
       total,
       rebuilt,
       firstSync,

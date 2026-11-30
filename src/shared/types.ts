@@ -172,19 +172,25 @@ export interface MailAccount {
   }
   enabled: boolean
   sync?: {
-    recentDays?: number
-    /** 自动轮询间隔（分钟）；只允许 POLL_INTERVAL_MINUTES 中的值，缺省 5。 */
+    /** 自动轮询间隔（分钟）；NEVER_POLL 表示不轮询，缺省 5。 */
     intervalMinutes?: number
+    /** 是否保持 INBOX IDLE 实时监听；缺省 true。 */
+    idle?: boolean
   }
 }
 
 /** 自动轮询间隔可选值（分钟）；账号设置下拉与逻辑层校验共用。 */
 export const POLL_INTERVAL_MINUTES = [5, 10, 30, 60] as const
 
+/** intervalMinutes 取该值表示永不轮询；IDLE 与手动同步不受影响。 */
+export const NEVER_POLL = 0
+
 /** 旧配置没有 intervalMinutes 时的默认轮询间隔（分钟）。 */
 export const DEFAULT_POLL_INTERVAL_MINUTES = 5
 
-export type PollIntervalMinutes = (typeof POLL_INTERVAL_MINUTES)[number]
+export type PollIntervalMinutes =
+  | (typeof POLL_INTERVAL_MINUTES)[number]
+  | typeof NEVER_POLL
 
 /** 正文缓存文件 bodies/<uid>.json；schema 2 修正 cid 属性提取。 */
 export interface CachedBody {

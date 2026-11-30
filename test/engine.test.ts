@@ -214,6 +214,60 @@ test('首次同步只拉标题并回填历史；正文不自动预取', async ()
   )
 })
 
+test('loadMoreHistory 按需向前补一批历史，不改同步游标', async () => {
+  const messages = Array.from({ length: 100 }, (_, index) =>
+    fakeMessage(index + 1),
+  )
+  const client = new FakeClient(100, messages)
+  await withEngine(
+    async (engine, settings, secrets) => {
+      settings.accounts = [
+        accountOf({
+          imap: {
+            host: '127.0.0.1',
+            port: 1,
+            secure: false,
+            starttls: false,
+            login: 'me@example.com',
+          },
+        }),
+      ]
+      secrets.passwords.set('account:acc-1:imap', 'password')
+      await engine.reload()
+
+      // 预置最近 50 封，模拟首次同步窗口；不触发 firstSync 的后台回填。
+      await engine.store.upsertFolder({
+        accountId: 'acc-1',
+        name: 'INBOX',
+        uidValidity: 100,
+        uidNext: 101,
+        totalCount: 100,
+        unreadCount: 0,
+      })
+      await engine.store.upsertMessages(
+        messages.slice(50).map((message) => summaryOf({ uid: message.uid })),
+      )
+
+      const result = await engine.loadMoreHistory('acc-1', 'INBOX')
+      assert.deepEqual(result, { added: 50, hasMore: false })
+      assert.equal(
+        (await engine.store.listMessages('acc-1', 'INBOX')).length,
+        100,
+      )
+      // 回填只补本地索引，不推进增量同步游标。
+      assert.equal(
+        (await engine.store.getFolder('acc-1', 'INBOX'))?.uidNext,
+        101,
+      )
+    },
+    {
+      createConnection: () =>
+        new FakeConnection(client) as unknown as ImapConnection,
+      watchInbox: false,
+    },
+  )
+})
+
 test('syncBodies 按时间倒序逐封下载并发送进度与终态', async () => {
   const calls: number[] = []
   const events: BodySyncProgress[] = []

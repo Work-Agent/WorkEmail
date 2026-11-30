@@ -19,6 +19,7 @@ import {
 import { describeError } from '../../shared/page-client'
 import {
   DEFAULT_POLL_INTERVAL_MINUTES,
+  NEVER_POLL,
   POLL_INTERVAL_MINUTES,
 } from '../../shared/types'
 import { mailApi } from '../shared/api'
@@ -59,9 +60,10 @@ interface AccountForm {
   smtpLogin: string
   smtpPassword: string
   enabled: boolean
-  recentDays: string
-  /** 自动轮询间隔（分钟）；下拉只提供 POLL_INTERVAL_MINUTES。 */
+  /** 自动轮询间隔（分钟）；"0" 表示永不轮询。 */
   intervalMinutes: string
+  /** 是否保持 INBOX IDLE 实时监听。 */
+  idleEnabled: boolean
 }
 
 function emptyForm(): AccountForm {
@@ -81,8 +83,8 @@ function emptyForm(): AccountForm {
     smtpLogin: '',
     smtpPassword: '',
     enabled: true,
-    recentDays: '30',
     intervalMinutes: String(DEFAULT_POLL_INTERVAL_MINUTES),
+    idleEnabled: true,
   }
 }
 
@@ -104,13 +106,11 @@ function formOf(account: AccountInfo): AccountForm {
     smtpLogin: account.smtp?.login ?? '',
     smtpPassword: '',
     enabled: account.enabled,
-    recentDays:
-      account.sync?.recentDays !== undefined
-        ? String(account.sync.recentDays)
-        : '',
     intervalMinutes: String(
       account.sync?.intervalMinutes ?? DEFAULT_POLL_INTERVAL_MINUTES,
     ),
+    // 缺省视为开启；只有显式关闭过才显示为未勾选。
+    idleEnabled: account.sync?.idle !== false,
   }
 }
 
@@ -202,11 +202,16 @@ export function SettingsPanel({
     const imapLogin = form.imapLogin.trim() || email
     const imapPort = Number(form.imapPort)
     if (!email) {
-      setFormError('请填写邮箱地址')
+      setFormError('请填写邮箱地址，例如 name@example.com')
+      return null
+    }
+    // 只做宽松校验（必须有 @ 且两侧非空），避免误伤内网或非常规地址。
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) {
+      setFormError('邮箱地址格式不正确，需要包含 @，例如 name@example.com')
       return null
     }
     if (!imapHost) {
-      setFormError('请填写 IMAP 服务器地址')
+      setFormError('请填写 IMAP 服务器地址，例如 imap.example.com')
       return null
     }
     if (!Number.isInteger(imapPort) || imapPort <= 0 || imapPort > 65535) {
@@ -217,7 +222,8 @@ export function SettingsPanel({
     if (form.smtpEnabled) {
       const smtpHost = form.smtpHost.trim() || imapHost
       const smtpPort = Number(form.smtpPort)
-      const smtpLogin = form.smtpLogin.trim() || imapLogin
+      // 留空一律使用邮箱地址，不回退到 IMAP 用户名（两者可以不同）。
+      const smtpLogin = form.smtpLogin.trim() || email
       if (!Number.isInteger(smtpPort) || smtpPort <= 0 || smtpPort > 65535) {
         setFormError('SMTP 端口需在 1–65535 之间')
         return null
@@ -229,18 +235,17 @@ export function SettingsPanel({
         login: smtpLogin,
       }
     }
-    const recentDays = Number(form.recentDays)
     const intervalMinutes = Number(form.intervalMinutes)
-    const sync: Record<string, number> = {}
-    if (Number.isFinite(recentDays) && recentDays > 0) {
-      sync.recentDays = recentDays
-    }
+    const sync: Record<string, number | boolean> = {}
     // 只提交下拉提供的合法值；逻辑层 normalizeSyncConfig 会再校验一次。
     if (
+      intervalMinutes === NEVER_POLL ||
       (POLL_INTERVAL_MINUTES as readonly number[]).includes(intervalMinutes)
     ) {
       sync.intervalMinutes = intervalMinutes
     }
+    // 开启是缺省行为，不写冗余字段；只有显式关闭才持久化。
+    if (!form.idleEnabled) sync.idle = false
     return {
       ...(form.id ? { id: form.id } : {}),
       email,
@@ -349,8 +354,8 @@ export function SettingsPanel({
         </div>
       )}
       <div className="settings-meta">
-        默认自动同步间隔：{formatInterval(syncIntervalMs)}
-        ；每个账号可在“同步策略”中单独调整。
+        新账号默认每 {formatInterval(syncIntervalMs)} 自动检查一次新邮件；
+        每个账号可在“同步策略”中调整间隔、关闭自动轮询或关闭实时监听。
       </div>
 
       <div className="settings-grid">
@@ -429,12 +434,7 @@ export function SettingsPanel({
               </div>
               <div className="account-line">
                 <span className="account-line-label">同步</span>
-                <span>
-                  {`每 ${
-                    account.sync?.intervalMinutes ??
-                    DEFAULT_POLL_INTERVAL_MINUTES
-                  } 分钟轮询`}
-                </span>
+                <span>{syncSummary(account)}</span>
               </div>
             </div>
           </article>
@@ -546,10 +546,19 @@ export function SettingsPanel({
             </header>
 
             <div className="settings-form-body">
+              <div className="settings-meta">
+                带 <span className="required-mark">*</span>{' '}
+                的为必填项；IMAP / SMTP 用户名留空时使用上面填写的邮箱地址。
+              </div>
               <div className="settings-section">基本信息</div>
               <div className="settings-row">
                 <label className="compose-field">
-                  <span className="compose-label">邮箱地址</span>
+                  <span className="compose-label">
+                    邮箱地址
+                    <span className="required-mark" title="必填">
+                      *
+                    </span>
+                  </span>
                   <input
                     className="input"
                     value={form.email}
@@ -558,15 +567,7 @@ export function SettingsPanel({
                     spellCheck={false}
                     placeholder="name@example.com"
                     onChange={(event) =>
-                      setForm({
-                        ...form,
-                        email: event.target.value,
-                        ...(!form.id &&
-                        !form.imapLogin &&
-                        event.target.value.includes('@')
-                          ? { imapLogin: event.target.value }
-                          : {}),
-                      })
+                      setForm({ ...form, email: event.target.value })
                     }
                   />
                 </label>
@@ -611,7 +612,12 @@ export function SettingsPanel({
               <div className="settings-section">IMAP（收信）</div>
               <div className="settings-row">
                 <label className="compose-field">
-                  <span className="compose-label">服务器</span>
+                  <span className="compose-label">
+                    服务器
+                    <span className="required-mark" title="必填">
+                      *
+                    </span>
+                  </span>
                   <input
                     className="input"
                     value={form.imapHost}
@@ -625,7 +631,12 @@ export function SettingsPanel({
                   />
                 </label>
                 <label className="compose-field narrow">
-                  <span className="compose-label">端口</span>
+                  <span className="compose-label">
+                    端口
+                    <span className="required-mark" title="必填">
+                      *
+                    </span>
+                  </span>
                   <input
                     className="input"
                     value={form.imapPort}
@@ -640,13 +651,13 @@ export function SettingsPanel({
               </div>
               <div className="settings-row">
                 <label className="compose-field">
-                  <span className="compose-label">用户名</span>
+                  <span className="compose-label">用户名（留空同邮箱地址）</span>
                   <input
                     className="input"
                     value={form.imapLogin}
-                    required
                     disabled={busy}
                     spellCheck={false}
+                    placeholder={form.email || '留空则使用邮箱地址'}
                     onChange={(event) =>
                       setForm({ ...form, imapLogin: event.target.value })
                     }
@@ -662,6 +673,7 @@ export function SettingsPanel({
                     value={form.imapPassword}
                     disabled={busy || !secretsReady}
                     autoComplete="new-password"
+                    placeholder="邮箱授权三方客户端密码"
                     onChange={(event) =>
                       setForm({ ...form, imapPassword: event.target.value })
                     }
@@ -725,13 +737,14 @@ export function SettingsPanel({
                   <div className="settings-row">
                     <label className="compose-field">
                       <span className="compose-label">
-                        用户名（留空同 IMAP）
+                        用户名（留空同邮箱地址）
                       </span>
                       <input
                         className="input"
                         value={form.smtpLogin}
                         disabled={busy}
                         spellCheck={false}
+                        placeholder={form.email || '留空则使用邮箱地址'}
                         onChange={(event) =>
                           setForm({ ...form, smtpLogin: event.target.value })
                         }
@@ -747,6 +760,7 @@ export function SettingsPanel({
                         value={form.smtpPassword}
                         disabled={busy || !secretsReady}
                         autoComplete="new-password"
+                        placeholder="留空使用 IMAP 密码"
                         onChange={(event) =>
                           setForm({
                             ...form,
@@ -773,19 +787,6 @@ export function SettingsPanel({
               <div className="settings-section">同步策略</div>
               <div className="settings-row">
                 <label className="compose-field narrow">
-                  <span className="compose-label">最近天数（暂未生效）</span>
-                  <input
-                    className="input"
-                    value={form.recentDays}
-                    disabled={busy}
-                    inputMode="numeric"
-                    placeholder="不限"
-                    onChange={(event) =>
-                      setForm({ ...form, recentDays: event.target.value })
-                    }
-                  />
-                </label>
-                <label className="compose-field narrow">
                   <span className="compose-label">自动轮询</span>
                   <select
                     className="input"
@@ -800,15 +801,31 @@ export function SettingsPanel({
                         每 {minutes} 分钟
                       </option>
                     ))}
+                    <option value={NEVER_POLL}>永不轮询</option>
                   </select>
+                </label>
+                <label className="compose-check">
+                  <input
+                    type="checkbox"
+                    checked={form.idleEnabled}
+                    disabled={busy}
+                    onChange={(event) =>
+                      setForm({ ...form, idleEnabled: event.target.checked })
+                    }
+                  />
+                  实时监听新邮件（IDLE）
                 </label>
               </div>
               <div className="settings-meta">
                 同步只拉取邮件标题：首次同步取最近 50 封，更早的邮件由后台
                 每批 50 封补齐标题，批间间隔 2 秒；新邮件也只同步标题。
                 正文请用邮件列表工具栏的“正文”按钮按需下载，或打开邮件时
-                获取，新邮件不会自动读取正文。“自动轮询”决定后台兜底检查
-                新邮件的间隔；服务器支持 IDLE 时新邮件会实时同步。
+                获取，新邮件不会自动读取正文。
+                <br />
+                “自动轮询”决定后台兜底检查新邮件的间隔；选择“永不轮询”后
+                不会自动检查，可随时点邮件列表工具栏的“同步”手动检查。
+                “实时监听”依赖服务器支持 IDLE：开启后新邮件会即时到达，
+                关闭后只能靠轮询或手动同步发现新邮件。
               </div>
             </div>
 
@@ -854,6 +871,14 @@ export function SettingsPanel({
       )}
     </section>
   )
+}
+
+/** 账号卡片上的同步摘要：自动轮询间隔 + 实时监听状态。 */
+function syncSummary(account: AccountInfo): string {
+  const minutes = account.sync?.intervalMinutes ?? DEFAULT_POLL_INTERVAL_MINUTES
+  const polling = minutes > 0 ? `每 ${minutes} 分钟轮询` : '不自动轮询'
+  const idle = account.sync?.idle === false ? '实时监听已关闭' : '实时监听已开启'
+  return `${polling} · ${idle}`
 }
 
 function formatInterval(ms: number): string {

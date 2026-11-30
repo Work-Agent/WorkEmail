@@ -29,6 +29,7 @@ import type { ImapConnection } from '../src/logic/sync/connection'
 import { EmailFiles } from '../src/logic/files'
 import {
   createEmailPageApi,
+  type EmailListChangedEvent,
   type EmailPageApiDeps,
 } from '../src/logic/page-api'
 import { messageRef } from '../src/logic/ref'
@@ -295,6 +296,21 @@ class FakeEngine {
     return []
   }
 
+  /** 页面“加载更多”调用记录；测试可定制返回值。 */
+  readonly loadMores: Array<{ accountId: string; folder: string }> = []
+  loadMoreResult: { added: number; hasMore: boolean } = {
+    added: 0,
+    hasMore: false,
+  }
+
+  async loadMoreHistory(
+    accountId: string,
+    folder: string,
+  ): Promise<{ added: number; hasMore: boolean }> {
+    this.loadMores.push({ accountId, folder })
+    return this.loadMoreResult
+  }
+
   async connection(): Promise<ImapConnection> {
     return this.connectionValue as unknown as ImapConnection
   }
@@ -429,6 +445,8 @@ async function setup(
     settings?: FakeSettings
     secrets?: FakeSecrets
     deliver?: EmailPageApiDeps['deliver']
+    onListChanged?: EmailPageApiDeps['notifyListChanged']
+    onDraftsChanged?: EmailPageApiDeps['notifyDraftsChanged']
   } = {},
 ): Promise<Harness> {
   const store = new MemoryStore()
@@ -476,6 +494,12 @@ async function setup(
     settings,
     secrets,
     log: () => undefined,
+    ...(options.onListChanged
+      ? { notifyListChanged: options.onListChanged }
+      : {}),
+    ...(options.onDraftsChanged
+      ? { notifyDraftsChanged: options.onDraftsChanged }
+      : {}),
     deliver:
       options.deliver ??
       (async (delivery) => {
@@ -575,7 +599,10 @@ test('mail.list 与 mail.search 校验账号并只返回摘要', async () => {
 })
 
 test('mail.markRead 与 markFlagged 写服务器后更新本地 flags', async () => {
-  const harness = await setup()
+  const changes: EmailListChangedEvent[] = []
+  const harness = await setup({
+    onListChanged: (event) => changes.push(event),
+  })
   try {
     await harness.api['mail.markRead']!({ refs: [REF] })
     assert.deepEqual(harness.connection.client.flagsAdds, [
@@ -592,6 +619,10 @@ test('mail.markRead 与 markFlagged 写服务器后更新本地 flags', async ()
     await harness.api['mail.markFlagged']!({ refs: [REF], flagged: false })
     assert.deepEqual(harness.connection.client.flagsRemoves, [
       { range: '1', flags: ['\\Flagged'] },
+    ])
+    assert.deepEqual(changes, [
+      { reason: 'messages', accountId: 'acc-1' },
+      { reason: 'messages', accountId: 'acc-1' },
     ])
   } finally {
     await cleanup(harness)
@@ -620,7 +651,11 @@ test('mail.markRead 后用服务器 STATUS 校准文件夹计数', async () => {
 })
 
 test('mail.move 校验目标文件夹并在成功后清理源行与正文缓存', async () => {
-  const harness = await setup({ folders: [folderState('Archive')] })
+  const changes: EmailListChangedEvent[] = []
+  const harness = await setup({
+    folders: [folderState('Archive')],
+    onListChanged: (event) => changes.push(event),
+  })
   try {
     await harness.store.write(
       { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
@@ -638,11 +673,14 @@ test('mail.move 校验目标文件夹并在成功后清理源行与正文缓存'
         harness.api['mail.move']!({ refs: [REF], folder: 'Missing' }),
       /目标文件夹不存在/,
     )
+    // 校验阶段失败不能通知列表。
+    assert.deepEqual(changes, [])
 
     await harness.api['mail.move']!({
       refs: [REF],
       folder: 'Archive',
     })
+    assert.deepEqual(changes, [{ reason: 'messages', accountId: 'acc-1' }])
     assert.deepEqual(harness.connection.client.moves, [
       { range: '1', destination: 'Archive' },
     ])
@@ -664,7 +702,10 @@ test('mail.move 校验目标文件夹并在成功后清理源行与正文缓存'
 })
 
 test('mail.delete 先软删，有回收站时移动，无回收站/永久删除调用 EXPUNGE', async () => {
-  const soft = await setup()
+  const softChanges: EmailListChangedEvent[] = []
+  const soft = await setup({
+    onListChanged: (event) => softChanges.push(event),
+  })
   try {
     const result = (await soft.api['mail.delete']!({ refs: [REF] })) as {
       deleted: number
@@ -679,11 +720,18 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
       (await soft.store.listFolder('acc-1', 'INBOX')).items.length,
       0,
     )
+    assert.deepEqual(softChanges, [
+      { reason: 'messages', accountId: 'acc-1' },
+    ])
   } finally {
     await cleanup(soft)
   }
 
-  const trashed = await setup({ folders: [folderState('Trash')] })
+  const trashedChanges: EmailListChangedEvent[] = []
+  const trashed = await setup({
+    folders: [folderState('Trash')],
+    onListChanged: (event) => trashedChanges.push(event),
+  })
   try {
     const result = (await trashed.api['mail.delete']!({ refs: [REF] })) as {
       deleted: number
@@ -693,11 +741,17 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
     assert.deepEqual(trashed.connection.client.moves, [
       { range: '1', destination: 'Trash' },
     ])
+    assert.deepEqual(trashedChanges, [
+      { reason: 'messages', accountId: 'acc-1' },
+    ])
   } finally {
     await cleanup(trashed)
   }
 
-  const permanent = await setup()
+  const permanentChanges: EmailListChangedEvent[] = []
+  const permanent = await setup({
+    onListChanged: (event) => permanentChanges.push(event),
+  })
   try {
     await permanent.api['mail.delete']!({ refs: [REF], permanent: true })
     assert.deepEqual(permanent.connection.client.deletes, ['1'])
@@ -710,6 +764,9 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
       }),
       null,
     )
+    assert.deepEqual(permanentChanges, [
+      { reason: 'messages', accountId: 'acc-1' },
+    ])
   } finally {
     await cleanup(permanent)
   }
@@ -758,7 +815,13 @@ test('mail.delete 服务器失败保留软删，重试成功后才硬删', async
 test('mail.account.save 先写密码再落配置并 reload', async () => {
   const settings = new FakeSettings()
   const secrets = new FakeSecrets()
-  const harness = await setup({ settings, secrets, accounts: [] })
+  const changes: EmailListChangedEvent[] = []
+  const harness = await setup({
+    settings,
+    secrets,
+    accounts: [],
+    onListChanged: (event) => changes.push(event),
+  })
   try {
     const result = (await harness.api['mail.account.save']!({
       email: 'new@example.com',
@@ -788,6 +851,9 @@ test('mail.account.save 先写密码再落配置并 reload', async () => {
     assert.equal(saved[0]!.email, 'new@example.com')
     assert.equal((saved[0] as unknown as Record<string, unknown>)['password'], undefined)
     assert.equal(harness.engine.reloads, 1)
+    assert.deepEqual(changes, [
+      { reason: 'account-save', accountId: result.id },
+    ])
   } finally {
     await cleanup(harness)
   }
@@ -796,10 +862,12 @@ test('mail.account.save 先写密码再落配置并 reload', async () => {
 test('mail.account.remove 停连接、删配置、reload 后删 secrets', async () => {
   const settings = new FakeSettings()
   const secrets = new FakeSecrets()
+  const changes: EmailListChangedEvent[] = []
   const harness = await setup({
     settings,
     secrets,
     accounts: [accountOf()],
+    onListChanged: (event) => changes.push(event),
   })
   try {
     settings.data.set('accounts', [accountOf()])
@@ -812,6 +880,9 @@ test('mail.account.remove 停连接、删配置、reload 后删 secrets', async 
     assert.deepEqual(settings.data.get('accounts'), [])
     assert.equal(secrets.data.has('account:acc-1:imap'), false)
     assert.equal(secrets.data.has('account:acc-1:smtp'), false)
+    assert.deepEqual(changes, [
+      { reason: 'account-remove', accountId: 'acc-1' },
+    ])
   } finally {
     await cleanup(harness)
   }
@@ -1344,7 +1415,8 @@ test('contacts.*：增删改查与账号校验', async () => {
 })
 
 test('drafts.*：保存、列出、读取与删除', async () => {
-  const harness = await setup()
+  let draftEvents = 0
+  const harness = await setup({ onDraftsChanged: () => { draftEvents += 1 } })
   const attachDir = await mkdtemp(join(tmpdir(), 'email-draft-'))
   const attachment = join(attachDir, 'note.txt')
   await writeFile(attachment, 'draft-attachment')
@@ -1397,8 +1469,65 @@ test('drafts.*：保存、列出、读取与删除', async () => {
         }),
       /邮件账号不存在/,
     )
+    // 成功保存与删除各通知一次，详情页保存后主界面的草稿计数才能刷新。
+    assert.equal(draftEvents, 2)
   } finally {
     await rm(attachDir, { recursive: true, force: true })
+    await cleanup(harness)
+  }
+})
+
+test('drafts.saveRemote：写入服务器草稿箱并保留 Bcc', async () => {
+  const harness = await setup()
+  // 服务器的草稿箱用 special-use 标记；Sent 已存在，不能误选。
+  harness.connection.listEntries.push({
+    path: 'Drafts',
+    name: 'Drafts',
+    specialUse: '\\Drafts',
+    flags: new Set(),
+  })
+  try {
+    const result = (await harness.api['drafts.saveRemote']!({
+      accountId: 'acc-1',
+      to: ['to@example.com'],
+      bcc: ['hidden@example.com'],
+      subject: 'draft in progress',
+      bodyHtml: '<p>draft body</p>',
+    })) as { folder: string; uid?: number }
+
+    assert.equal(result.folder, 'Drafts')
+    assert.equal(result.uid, 1)
+    assert.equal(harness.connection.appends.length, 1)
+    const appended = harness.connection.appends[0]!
+    assert.equal(appended.folder, 'Drafts')
+    assert.deepEqual(appended.flags, ['\\Draft', '\\Seen'])
+    const raw = appended.raw.toString('utf8')
+    // 草稿不会投递，密送地址必须保留，恢复草稿后才能继续编辑。
+    assert.ok(/^bcc: hidden@example\.com$/im.test(raw))
+    assert.ok(/^subject: draft in progress$/im.test(raw))
+    // 写入后立即同步该文件夹，左侧文件夹计数才能更新。
+    assert.deepEqual(harness.engine.syncs, [
+      { accountId: 'acc-1', folder: 'Drafts' },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('drafts.saveRemote：没有草稿文件夹时明确报错且不 append', async () => {
+  const harness = await setup()
+  try {
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.saveRemote']!({
+          accountId: 'acc-1',
+          subject: 'no drafts folder',
+          bodyHtml: '<p>x</p>',
+        }),
+      /没有草稿文件夹/,
+    )
+    assert.equal(harness.connection.appends.length, 0)
+  } finally {
     await cleanup(harness)
   }
 })
@@ -1466,6 +1595,46 @@ test('mail.folders 枚举服务器文件夹并写入未读状态', async () => {
     // 新文件夹的游标留待首次同步推进，不直接采用服务器当前 UIDNEXT。
     assert.equal(stored?.uidNext, 0)
     assert.equal(stored?.lastSyncAt, undefined)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.loadMore 校验账号与文件夹后转发给引擎', async () => {
+  const harness = await setup()
+  try {
+    harness.engine.loadMoreResult = { added: 50, hasMore: true }
+    const result = await harness.api['mail.loadMore']!({
+      accountId: 'acc-1',
+      folder: '已发送',
+    })
+    assert.deepEqual(result, { added: 50, hasMore: true })
+    assert.deepEqual(harness.engine.loadMores, [
+      { accountId: 'acc-1', folder: '已发送' },
+    ])
+
+    await assert.rejects(
+      harness.api['mail.loadMore']!({ accountId: 'missing' }),
+      /邮件账号不存在/,
+    )
+    assert.equal(harness.engine.loadMores.length, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.sync 与 mail.folders 后发出列表变更事件', async () => {
+  const changes: EmailListChangedEvent[] = []
+  const harness = await setup({
+    onListChanged: (event) => changes.push(event),
+  })
+  try {
+    await harness.api['mail.sync']!({ accountId: 'acc-1', folder: 'INBOX' })
+    await harness.api['mail.folders']!({ accountId: 'acc-1' })
+    assert.deepEqual(changes, [
+      { reason: 'sync', accountId: 'acc-1' },
+      { reason: 'folders', accountId: 'acc-1' },
+    ])
   } finally {
     await cleanup(harness)
   }

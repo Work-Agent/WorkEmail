@@ -68,7 +68,9 @@ import type {
   DraftsStore,
 } from './store/local-store'
 import {
+  saveDraftToRemote,
   sendMail,
+  type DraftRemoteResult,
   type MailSendResult,
   type SendDeliver,
 } from './send'
@@ -86,6 +88,7 @@ export const EMAIL_COMMANDS = {
   'mail.body': { summary: '读取单封正文视图' },
   'mail.folders': { summary: '从服务器枚举文件夹' },
   'mail.sync': { summary: '同步邮件标题' },
+  'mail.loadMore': { summary: '从服务器加载更早的邮件' },
   'mail.bodies.plan': { summary: '统计待同步正文数量' },
   'mail.bodies.sync': { summary: '启动正文同步' },
   'mail.bodies.cancel': { summary: '取消正文同步' },
@@ -114,6 +117,7 @@ export const EMAIL_COMMANDS = {
   'contacts.delete': { summary: '删除联系人' },
   'contacts.touch': { summary: '更新联系人最近使用时间' },
   'drafts.save': { summary: '保存草稿' },
+  'drafts.saveRemote': { summary: '保存草稿到服务器草稿箱' },
   'drafts.list': { summary: '列出草稿' },
   'drafts.get': { summary: '读取草稿' },
   'drafts.delete': { summary: '删除草稿' },
@@ -135,6 +139,19 @@ const MAX_REMOTE_BATCH = 20
 const REMOTE_CONCURRENCY = 4
 const TRASH_PATTERN =
   /^(trash|deleted|deleted messages|deleted items|bin|已删除|已删除邮件|回收站|垃圾箱)$/i
+
+/** `mail:changed` 事件的触发原因；不含邮件内容。 */
+export type EmailListChangeReason =
+  | 'account-save'
+  | 'account-remove'
+  | 'folders'
+  | 'messages'
+  | 'sync'
+
+export interface EmailListChangedEvent {
+  reason: EmailListChangeReason
+  accountId?: string
+}
 
 export interface EmailPageApiDeps {
   engine: MailEngine
@@ -164,6 +181,16 @@ export interface EmailPageApiDeps {
     status(): { available: boolean; backend?: string; reason?: string }
   }
   log(message: string): void
+  /**
+   * 账号、文件夹或同步结果可能变化时通知页面与宿主侧栏。
+   * 只用于触发重算，事件负载不含邮件内容与凭证。
+   */
+  notifyListChanged?: (event: EmailListChangedEvent) => void
+  /**
+   * 本地草稿增删后通知页面刷新草稿计数与草稿列表。
+   * 详情页与主界面是两个页面，只能靠事件同步。
+   */
+  notifyDraftsChanged?: () => void
   /** 测试注入 SMTP 投递；生产环境不传，走 nodemailer。 */
   deliver?: SendDeliver
 }
@@ -372,14 +399,32 @@ export function createEmailPageApi(
           unreadCount: status?.unseen ?? 0,
         })
       }
-      return deps.store.listFolders(accountId)
+      const folders = await deps.store.listFolders(accountId)
+      // 文件夹计数已更新；通知宿主侧栏重算 badge 与节点状态。
+      deps.notifyListChanged?.({ reason: 'folders', accountId })
+      return folders
     },
 
     'mail.sync': async (input): Promise<AccountSyncOutcome[]> => {
       const raw = objectOf(input)
       const accountId = optionalString(raw['accountId'])
       const folder = folderOf(raw['folder'], 'INBOX')
-      return deps.engine.sync(accountId ?? undefined, folder)
+      const outcomes = await deps.engine.sync(accountId ?? undefined, folder)
+      // 新增邮件已通过 mail:new 通知；这里再通知一次，覆盖“没有新增但
+      // 文件夹计数/状态变化”的情况（例如手动同步后侧栏计数未刷新）。
+      deps.notifyListChanged?.({
+        reason: 'sync',
+        ...(accountId ? { accountId } : {}),
+      })
+      return outcomes
+    },
+
+    /** 本地分页耗尽后，按需从服务器向前补一批历史邮件。 */
+    'mail.loadMore': async (input) => {
+      const raw = objectOf(input)
+      const accountId = requireAccount(deps.engine, raw['accountId'])
+      const folder = folderOf(raw['folder'], 'INBOX')
+      return deps.engine.loadMoreHistory(accountId, folder)
     },
 
     /** 手动正文同步的待同步计数；范围语义与 sync 一致。 */
@@ -468,6 +513,7 @@ export function createEmailPageApi(
       const read = raw['read'] !== false
       const targets = await loadTargets(deps, raw['refs'])
       await setFlag(deps, targets, '\\Seen', read ? 'add' : 'remove')
+      notifyMessagesChanged(deps, targets)
       return { updated: targets.length }
     },
 
@@ -476,6 +522,7 @@ export function createEmailPageApi(
       const flagged = raw['flagged'] !== false
       const targets = await loadTargets(deps, raw['refs'])
       await setFlag(deps, targets, '\\Flagged', flagged ? 'add' : 'remove')
+      notifyMessagesChanged(deps, targets)
       return { updated: targets.length }
     },
 
@@ -491,6 +538,7 @@ export function createEmailPageApi(
       const moved = await moveTargets(deps, targets, folder)
       const sync = await deps.engine.sync(accountId, folder)
       const warning = sync.find((item) => item.error)?.error
+      notifyMessagesChanged(deps, targets)
       return {
         moved,
         folder,
@@ -517,6 +565,7 @@ export function createEmailPageApi(
 
       if (permanent) {
         await deletePermanently(deps, targets)
+        notifyMessagesChanged(deps, targets)
         return { deleted: targets.length, permanent: true }
       }
 
@@ -525,6 +574,7 @@ export function createEmailPageApi(
         const moved = await moveTargets(deps, targets, trash)
         const sync = await deps.engine.sync(accountId, trash)
         const warning = sync.find((item) => item.error)?.error
+        notifyMessagesChanged(deps, targets)
         return {
           deleted: moved,
           permanent: false,
@@ -535,6 +585,7 @@ export function createEmailPageApi(
 
       // 没有回收站：服务器上 STORE \Deleted + EXPUNGE；本地随后硬删。
       await deletePermanently(deps, targets)
+      notifyMessagesChanged(deps, targets)
       return { deleted: targets.length, permanent: false }
     },
 
@@ -814,7 +865,39 @@ export function createEmailPageApi(
     'drafts.save': async (input): Promise<DraftView> => {
       const raw = objectOf(input)
       const row = await deps.local.saveDraft(await draftInputOf(deps, raw))
+      // 详情页保存草稿时主界面仍在后台，必须通知它刷新草稿计数。
+      deps.notifyDraftsChanged?.()
       return projectDraft(deps, row)
+    },
+
+    'drafts.saveRemote': async (input): Promise<DraftRemoteResult> => {
+      const raw = objectOf(input)
+      const draft = await draftInputOf(deps, raw)
+      const account = deps.engine.account(draft.accountId)
+      if (!account) throw new Error('邮件账号不存在')
+      // 附件已在 draftInputOf 中由 token 物化为逻辑层绝对路径；
+      // saveDraftToRemote 会按发信同样的规则再校验一次。
+      return saveDraftToRemote(
+        {
+          dataDir: deps.dataDir,
+          connection: (id) => deps.engine.connection(id),
+          sync: (id, folder) => deps.engine.sync(id, folder),
+          log: (message) => deps.log(message),
+        },
+        account,
+        {
+          accountId: draft.accountId,
+          to: draft.to,
+          cc: draft.cc,
+          bcc: draft.bcc,
+          subject: draft.subject,
+          text: draft.bodyText,
+          html: draft.bodyHtml,
+          attachments: draft.attachments,
+          inReplyTo: draft.inReplyTo,
+          references: draft.references,
+        },
+      )
     },
 
     'drafts.list': async (input): Promise<DraftView[]> => {
@@ -835,6 +918,7 @@ export function createEmailPageApi(
       const raw = objectOf(input)
       const id = recordIdOf(raw['id'])
       await deps.local.removeDraft(id)
+      deps.notifyDraftsChanged?.()
       return { id }
     },
 
@@ -849,11 +933,17 @@ export function createEmailPageApi(
 
     'mail.account.save': async (input): Promise<AccountSaveResult> => {
       const raw = objectOf(input)
-      return withAccountWrite(() => saveAccount(deps, raw))
+      const result = await withAccountWrite(() => saveAccount(deps, raw))
+      // 账号列表已 reload；通知宿主侧栏与页面重新读取账号/文件夹。
+      deps.notifyListChanged?.({
+        reason: 'account-save',
+        accountId: result.id,
+      })
+      return result
     },
 
-    'mail.account.remove': async (input) =>
-      withAccountWrite(async () => {
+    'mail.account.remove': async (input) => {
+      const result = await withAccountWrite(async () => {
         const raw = objectOf(input)
         const id = requireText(raw['id'], '缺少账号 id')
         const accounts = deps.engine.accountsList()
@@ -878,7 +968,14 @@ export function createEmailPageApi(
           }
         }
         return { id, ...(warnings.length > 0 ? { warnings } : {}) }
-      }),
+      })
+      // 账号已从引擎与存储移除；通知宿主侧栏删掉对应节点。
+      deps.notifyListChanged?.({
+        reason: 'account-remove',
+        accountId: result.id,
+      })
+      return result
+    },
 
     'mail.account.test': async (input) => {
       const raw = objectOf(input)
@@ -1340,6 +1437,22 @@ function sameAccountOf(targets: MessageTarget[]): string {
     throw new Error('不能跨账号批量操作')
   }
   return accountId
+}
+
+/**
+ * 已读、星标、移动、删除改变的是已有邮件行，不会触发 mail:new；
+ * 补一次通知让宿主侧栏计数与页面列表立即重算，而不是等下一次同步。
+ */
+function notifyMessagesChanged(
+  deps: EmailPageApiDeps,
+  targets: MessageTarget[],
+): void {
+  if (targets.length === 0) return
+  const accountId = targets[0]?.ref.accountId
+  deps.notifyListChanged?.({
+    reason: 'messages',
+    ...(accountId ? { accountId } : {}),
+  })
 }
 
 async function setFlag(

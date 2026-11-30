@@ -218,6 +218,104 @@ export function pickSentFolder(
   return byName?.path ?? null
 }
 
+// ─── 云端草稿 ────────────────────────────────────────────────────────
+
+/** 常见“草稿”文件夹名（小写比较）；special-use 缺失时兜底。 */
+const DRAFT_FOLDER_NAMES = new Set([
+  'drafts',
+  'draft',
+  '草稿',
+  '草稿箱',
+  '草稿夹',
+  '草稿夾',
+])
+
+export interface DraftRemoteResult {
+  folder: string
+  /** 服务器支持 UIDPLUS 时返回新草稿的 UID。 */
+  uid?: number
+}
+
+/**
+ * 把当前内容直接写入服务器的草稿箱（IMAP APPEND + \Draft）。
+ * 与本地草稿相互独立：本地草稿仍由 drafts.save 维护，这里只负责云端副本。
+ * 每次调用都会追加一封新草稿，不覆盖服务器上的旧版本。
+ */
+export async function saveDraftToRemote(
+  deps: SendDeps,
+  account: MailAccount,
+  input: MailSendInput,
+): Promise<DraftRemoteResult> {
+  const normalized = await normalizeSend(deps, input)
+  const options = buildMailOptions(account, normalized)
+  // 草稿不会投递，密送地址要保留在消息头里，恢复草稿时才能继续编辑；
+  // 发信路径的 buildMailOptions 仍刻意不写 Bcc（见上方注释）。
+  if (normalized.bcc.length > 0) options.bcc = normalized.bcc.map(toAddress)
+  const raw = await buildRaw(options)
+
+  let connection: ImapConnection | null
+  try {
+    connection = await deps.connection(account.id)
+  } catch (error) {
+    deps.log(`保存云端草稿取 IMAP 连接失败：${describeError(error)}`)
+    connection = null
+  }
+  if (!connection) {
+    throw new Error('IMAP 连接不可用，无法保存到云端草稿箱')
+  }
+
+  let folder: string | null = null
+  try {
+    folder = await resolveDraftsFolder(connection)
+  } catch (error) {
+    deps.log(`探测草稿文件夹失败：${describeError(error)}`)
+    throw new Error(`未找到草稿文件夹：${describeError(error)}`)
+  }
+  if (!folder) {
+    throw new Error('服务器上没有草稿文件夹，无法保存到云端草稿箱')
+  }
+
+  const result = await connection.run((client) =>
+    client.append(folder, raw, ['\\Draft', '\\Seen']),
+  )
+  if (result === false) throw new Error('服务器拒绝保存草稿')
+
+  // 草稿已写入服务器；同步失败不影响结果，下次刷新文件夹仍能看到。
+  try {
+    await deps.sync(account.id, folder)
+  } catch (error) {
+    deps.log(`草稿文件夹同步失败：${describeError(error)}`)
+  }
+
+  const uid =
+    typeof result === 'object' && result !== null &&
+    typeof result.uid === 'number'
+      ? result.uid
+      : undefined
+  return { folder, ...(uid !== undefined ? { uid } : {}) }
+}
+
+/** 选择草稿文件夹；导出给测试与后续设置项复用。 */
+export function pickDraftsFolder(
+  entries: Array<{ path: string; name?: string; specialUse?: string }>,
+): string | null {
+  const bySpecialUse = entries.find(
+    (entry) => entry.specialUse === '\\Drafts',
+  )
+  if (bySpecialUse) return bySpecialUse.path
+  const byName = entries.find((entry) =>
+    DRAFT_FOLDER_NAMES.has((entry.name ?? '').toLowerCase()),
+  )
+  return byName?.path ?? null
+}
+
+async function resolveDraftsFolder(
+  connection: ImapConnection,
+): Promise<string | null> {
+  const entries = await connection.run((client) => client.list())
+  return pickDraftsFolder(entries)
+}
+
 // ─── 校验与规范化 ────────────────────────────────────────────────────
 
 async function normalizeSend(

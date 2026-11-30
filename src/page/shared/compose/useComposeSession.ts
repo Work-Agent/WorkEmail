@@ -48,6 +48,8 @@ export interface ComposeSession {
     inlineImages?: ComposeInlineImage[],
   ): Promise<boolean>
   saveDraft(latestHtml?: string): Promise<void>
+  /** 直接写入服务器草稿箱；不创建本地草稿记录。 */
+  saveRemoteDraft(latestHtml?: string): Promise<void>
   deleteDraft(): Promise<void>
 }
 
@@ -156,6 +158,28 @@ export function useComposeSession(
     }
   }
 
+  /** 把当前内容写入服务器草稿箱；与本地草稿相互独立。 */
+  async function saveRemoteDraft(latestHtml?: string): Promise<void> {
+    if (!compose || busy) return
+    setBusy(true)
+    setNotice(null)
+    try {
+      const result = await mailApi.drafts.saveRemote(
+        draftInputOf(compose, latestHtml),
+      )
+      setNotice({
+        type: 'ok',
+        text: `已存到云端草稿箱（${result.folder}）`,
+      })
+    } catch (cause) {
+      const text = `保存云端草稿失败：${describeError(cause)}`
+      setNotice({ type: 'error', text })
+      options.onError?.(text)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function deleteDraft(): Promise<void> {
     if (!compose?.draftId || busy) return
     if (!window.confirm('删除这封草稿？')) return
@@ -174,7 +198,18 @@ export function useComposeSession(
     }
   }
 
-  return { compose, busy, notice, open, update, close, send, saveDraft, deleteDraft }
+  return {
+    compose,
+    busy,
+    notice,
+    open,
+    update,
+    close,
+    send,
+    saveDraft,
+    saveRemoteDraft,
+    deleteDraft,
+  }
 }
 
 function draftInputOf(

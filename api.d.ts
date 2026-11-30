@@ -7,6 +7,7 @@ export interface PluginApi {
     "email.mail.body": { input: Record<string, never>; output: unknown };
     "email.mail.folders": { input: Record<string, never>; output: unknown };
     "email.mail.sync": { input: Record<string, never>; output: unknown };
+    "email.mail.loadMore": { input: Record<string, never>; output: unknown };
     "email.mail.bodies.plan": { input: Record<string, never>; output: unknown };
     "email.mail.bodies.sync": { input: Record<string, never>; output: unknown };
     "email.mail.bodies.cancel": { input: Record<string, never>; output: unknown };
@@ -35,6 +36,7 @@ export interface PluginApi {
     "email.contacts.delete": { input: Record<string, never>; output: unknown };
     "email.contacts.touch": { input: Record<string, never>; output: unknown };
     "email.drafts.save": { input: Record<string, never>; output: unknown };
+    "email.drafts.saveRemote": { input: Record<string, never>; output: unknown };
     "email.drafts.list": { input: Record<string, never>; output: unknown };
     "email.drafts.get": { input: Record<string, never>; output: unknown };
     "email.drafts.delete": { input: Record<string, never>; output: unknown };

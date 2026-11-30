@@ -133,8 +133,9 @@ test('syncFolder 在游标超前时补拉缺失的新邮件', async () => {
   client.fetchModes.length = 0
 
   const result = await run(client, store)
-  // 补拉用 SEARCH ALL 的 UID 窗口（这里 3 封都会返回），真正新增的是 UID 3。
-  assert.equal(result.added, 3)
+  // 补拉用 SEARCH ALL 的 UID 窗口（这里 3 封都会返回），但 added 只统计
+  // 真正新增的 UID 3，不能把窗口里已有的两封也算成新增。
+  assert.equal(result.added, 1)
   assert.deepEqual(result.refs.map((ref) => ref.uid), [3])
   assert.ok(client.fetchModes.includes('uid'))
 
@@ -296,7 +297,29 @@ test('syncFolder 在 EXAMINE 缺失 UIDNEXT 时用 STATUS 补查', async () => {
   client.fetchRanges.length = 0
   const second = await run(client, store)
   assert.deepEqual(second.refs.map((ref) => ref.uid), [61])
-  assert.ok(client.fetchRanges.includes('61:*'))
+  // 上界用 UIDNEXT - 1，不能写 `61:*`：越界范围在部分服务器上会回卷。
+  assert.ok(client.fetchRanges.includes('61:61'))
+})
+
+test('syncFolder 在 UIDNEXT 与最大 UID 之间有空洞时不回卷重复拉取', async () => {
+  const store = new MemoryStore()
+  const messages = Array.from({ length: 60 }, (_, index) =>
+    fakeMessage(index + 1),
+  )
+  const client = new FakeClient(100, messages)
+  await run(client, store)
+
+  // 最后一封已被删除：UIDNEXT 仍是 62，服务器最大 UID 只有 60。
+  // 若按 `61:*` 拉取，部分服务器会回卷到最后一封 UID 60；旧实现会把
+  // 这封已存在的邮件计入 added，页面每次同步都误报“新增 1 封”。
+  client.serverUidNext = 62
+  client.fetchRanges.length = 0
+  const result = await run(client, store)
+
+  assert.equal(result.added, 0)
+  assert.deepEqual(result.refs, [])
+  assert.ok(client.fetchRanges.includes('61:61'))
+  assert.ok(!client.fetchRanges.includes('61:*'))
 })
 
 test('syncFolder 在 UIDNEXT 完全不可用时对比 SEARCH ALL 同步新增', async () => {

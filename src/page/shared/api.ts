@@ -83,6 +83,14 @@ export const mailApi = {
     return pluginCall<SyncOutcome[]>('mail.sync', input)
   },
 
+  /** 本地已无更多时，从服务器向前补一批历史邮件。 */
+  loadMore(input: {
+    accountId: string
+    folder: string
+  }): Promise<{ added: number; hasMore: boolean }> {
+    return pluginCall('mail.loadMore', input)
+  },
+
   bodies: {
     /** 三档范围的待同步计数（只统计未缓存正文的邮件）。 */
     plan(input: {
@@ -262,6 +270,13 @@ export const mailApi = {
   drafts: {
     save(input: Record<string, unknown>): Promise<DraftRow> {
       return pluginCall<DraftRow>('drafts.save', input)
+    },
+
+    /** 直接写入服务器草稿箱；不创建本地草稿记录。 */
+    saveRemote(
+      input: Record<string, unknown>,
+    ): Promise<{ folder: string; uid?: number }> {
+      return pluginCall('drafts.saveRemote', input)
     },
 
     list(accountId?: string): Promise<DraftRow[]> {

@@ -78,6 +78,17 @@
       }
     },
     {
+      "name": "email.mail.loadMore",
+      "summary": "从服务器加载更早的邮件",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
       "name": "email.mail.bodies.plan",
       "summary": "统计待同步正文数量",
       "args": {},
@@ -377,6 +388,17 @@
     {
       "name": "email.drafts.save",
       "summary": "保存草稿",
+      "args": {},
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
+      "name": "email.drafts.saveRemote",
+      "summary": "保存草稿到服务器草稿箱",
       "args": {},
       "exitCodes": {
         "ok": 0,

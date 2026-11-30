@@ -33,7 +33,8 @@ export interface AccountInfo {
   imap: MailAccountEndpoint
   smtp?: MailAccountEndpoint
   enabled: boolean
-  sync?: { recentDays?: number; intervalMinutes?: number }
+  /** intervalMinutes 为 0 表示永不轮询；idle 缺省为开启。 */
+  sync?: { intervalMinutes?: number; idle?: boolean }
   hasPassword: boolean
   hasSmtpPassword: boolean
 }

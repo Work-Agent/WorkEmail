@@ -6,6 +6,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -185,12 +186,34 @@ export function App(): JSX.Element {
     }
   }, [loadState, loadDrafts])
 
+  // 列表请求必须与 UI 条件一一对应：请求发起时记录 key，响应回来时
+  // 只有 key 仍是当前值才允许写入。快速切换文件夹或搜索条件时，旧请求
+  // 以及旧同步回调发起的请求都不能覆盖新页面。
+  const listQueryKey = [
+    accountId,
+    folder,
+    searchActive ? '1' : '0',
+    query,
+    from,
+    since,
+    before,
+    unreadOnly ? '1' : '0',
+    hasAttachments ? '1' : '0',
+  ].join('\u0000')
+  const listQueryKeyRef = useRef(listQueryKey)
+  useLayoutEffect(() => {
+    listQueryKeyRef.current = listQueryKey
+  }, [listQueryKey])
+
   const loadList = useCallback(async () => {
     if (!accountId) {
       setItems([])
       setNextCursor(undefined)
       return
     }
+    // 旧闭包发起的加载直接放弃，不要影响当前列表的 loading/错误状态。
+    if (listQueryKey !== listQueryKeyRef.current) return
+    const requestKey = listQueryKey
     const ticket = ++requestSeq.current
     setListLoading(true)
     setListError('')
@@ -210,6 +233,7 @@ export function App(): JSX.Element {
           limit: PAGE_SIZE,
         })
         if (ticket !== requestSeq.current) return
+        if (requestKey !== listQueryKeyRef.current) return
         setItems(page.items)
         setNextCursor(page.nextCursor)
       } else {
@@ -219,15 +243,24 @@ export function App(): JSX.Element {
           limit: PAGE_SIZE,
         })
         if (ticket !== requestSeq.current) return
+        if (requestKey !== listQueryKeyRef.current) return
         setItems(page.items)
         setNextCursor(page.nextCursor)
       }
     } catch (cause) {
-      if (ticket === requestSeq.current) {
+      if (
+        ticket === requestSeq.current &&
+        requestKey === listQueryKeyRef.current
+      ) {
         setListError(describeError(cause))
       }
     } finally {
-      if (ticket === requestSeq.current) setListLoading(false)
+      if (
+        ticket === requestSeq.current &&
+        requestKey === listQueryKeyRef.current
+      ) {
+        setListLoading(false)
+      }
     }
   }, [
     accountId,
@@ -239,7 +272,15 @@ export function App(): JSX.Element {
     before,
     unreadOnly,
     hasAttachments,
+    listQueryKey,
   ])
+
+  // 同步回调可能晚于用户切换文件夹返回；始终调用当前列表加载函数，
+  // 避免用旧文件夹的闭包重新发起请求。
+  const loadListRef = useRef(loadList)
+  useLayoutEffect(() => {
+    loadListRef.current = loadList
+  }, [loadList])
 
   useEffect(() => {
     void loadList()
@@ -260,20 +301,12 @@ export function App(): JSX.Element {
         )
         if (failure?.error) showNotice('error', `同步失败：${failure.error}`)
         await loadState()
-        await loadList()
+        await loadListRef.current()
       })
       .catch((cause) => {
         showNotice('error', `同步失败：${describeError(cause)}`)
       })
-  }, [
-    accountId,
-    folder,
-    panel,
-    draftsView,
-    loadState,
-    loadList,
-    showNotice,
-  ])
+  }, [accountId, folder, panel, draftsView, loadState, showNotice])
 
   const selectionRef = useRef(selection)
   useEffect(() => {
@@ -289,6 +322,22 @@ export function App(): JSX.Element {
   // 后台同步产生新邮件时刷新；用户正在写信/联系人时不打断。
   useEffect(() => {
     pageEventHandlerRef.current = (event) => {
+      if (event.channel === 'mail:changed') {
+        // 账号/文件夹/同步结果变化只影响文件计数与选择；邮件列表的
+        // 新增仍由 mail:new 触发，避免重复查询。
+        void loadState().catch(() => undefined)
+        // 已读、星标、移动、删除只改已有行的状态，当前列表可见时补一次查询。
+        if (isMessageStateChange(event.payload) && mailVisibleRef.current) {
+          void loadList()
+        }
+        return
+      }
+      if (event.channel === 'mail:drafts') {
+        // 详情页保存/删除草稿后刷新草稿列表与图标计数；与当前面板无关，
+        // 设置页或联系人页打开时同样需要更新。
+        void loadDrafts()
+        return
+      }
       if (event.channel === 'mail:new') {
         void loadState().catch(() => undefined)
         if (mailVisibleRef.current) void loadList()
@@ -368,7 +417,7 @@ export function App(): JSX.Element {
         if (mailVisibleRef.current) void loadList()
       }
     }
-  }, [loadState, loadList, showNotice])
+  }, [loadState, loadList, loadDrafts, showNotice])
 
   // 订阅插件事件资源；只接收 email/events，避免把其他域的事件当成邮件事件。
   useEffect(() => {
@@ -423,6 +472,14 @@ export function App(): JSX.Element {
     () => [...new Set([...(state?.syncing ?? []), ...syncingIds])],
     [state?.syncing, syncingIds],
   )
+
+  // 服务器总数大于已显示条数时，本地分页耗尽后仍可向前补历史。
+  // 搜索模式只看本地 cursor，不把“加载更多”扩展到服务器。
+  const currentFolderTotal =
+    state?.folders[accountId]?.find((item) => item.name === folder)
+      ?.totalCount ?? 0
+  const hasMore =
+    Boolean(nextCursor) || (!searchActive && currentFolderTotal > items.length)
 
   /** 当前文件夹进行中的正文同步；其他账号/文件夹的任务在后台继续。 */
   const bodySync = useMemo(
@@ -579,12 +636,29 @@ export function App(): JSX.Element {
   }
 
   async function loadMore(): Promise<void> {
-    if (!accountId || !nextCursor || listLoading) return
-    const ticket = requestSeq.current
+    if (!accountId || listLoading) return
+    const requestKey = listQueryKey
+    const ticket = ++requestSeq.current
     const sinceTs = dayStart(since)
     const beforeTs = dayAfter(before)
     setListLoading(true)
     try {
+      let cursor = nextCursor
+      // 本地分页耗尽后，非搜索视图才向服务器要更早的一批；搜索范围
+      // 已经覆盖全部本地索引，不能靠补历史改变结果。
+      if (!cursor && !searchActive) {
+        const result = await mailApi.loadMore({ accountId, folder })
+        if (ticket !== requestSeq.current) return
+        if (requestKey !== listQueryKeyRef.current) return
+        if (result.added === 0 && !result.hasMore) {
+          showNotice('ok', '没有更多邮件了')
+          return
+        }
+        const last = items[items.length - 1]
+        if (!last) return
+        cursor = { date: last.date, uid: last.uid }
+      }
+      if (!cursor) return
       const page = searchActive
         ? await mailApi.search({
             accountId,
@@ -596,15 +670,16 @@ export function App(): JSX.Element {
             unreadOnly,
             hasAttachments,
             limit: PAGE_SIZE,
-            cursor: nextCursor,
+            cursor,
           })
         : await mailApi.list({
             accountId,
             folder,
-            cursor: nextCursor,
+            cursor,
             limit: PAGE_SIZE,
           })
       if (ticket !== requestSeq.current) return
+      if (requestKey !== listQueryKeyRef.current) return
       setItems((current) => {
         const seen = new Set(current.map((item) => item.ref))
         return [
@@ -614,11 +689,19 @@ export function App(): JSX.Element {
       })
       setNextCursor(page.nextCursor)
     } catch (cause) {
-      if (ticket === requestSeq.current) {
+      if (
+        ticket === requestSeq.current &&
+        requestKey === listQueryKeyRef.current
+      ) {
         setListError(describeError(cause))
       }
     } finally {
-      if (ticket === requestSeq.current) setListLoading(false)
+      if (
+        ticket === requestSeq.current &&
+        requestKey === listQueryKeyRef.current
+      ) {
+        setListLoading(false)
+      }
     }
   }
 
@@ -953,6 +1036,9 @@ export function App(): JSX.Element {
         onSaveDraft={(latestHtml) =>
           void composeSession.saveDraft(latestHtml)
         }
+        onSaveRemoteDraft={(latestHtml) =>
+          void composeSession.saveRemoteDraft(latestHtml)
+        }
         onDeleteDraft={() => void composeSession.deleteDraft()}
       />
     )
@@ -1047,7 +1133,7 @@ export function App(): JSX.Element {
             before={before}
             unreadOnly={unreadOnly}
             hasAttachments={hasAttachments}
-            nextCursor={nextCursor}
+            hasMore={hasMore}
             syncing={syncing.includes(accountId)}
             bodySync={bodySync}
             bodyPlan={bodyPlan}
@@ -1124,6 +1210,15 @@ function preferredFolder(folders: FolderInfo[] | undefined): string {
     (item) => item.name.toUpperCase() === 'INBOX',
   )
   return inbox?.name ?? folders[0]!.name
+}
+
+/** mail:changed 是否来自已读、星标、移动、删除等邮件状态变化。 */
+function isMessageStateChange(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as Record<string, unknown>)['reason'] === 'messages'
+  )
 }
 
 /** mail:bodies 的 payload 来自宿主桥；逐字段校验，格式不对就忽略。 */

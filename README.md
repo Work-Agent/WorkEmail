@@ -51,7 +51,14 @@ pnpm verify       # typecheck + test + build + 契约校验
 ## 安装到 WorkStudio
 
 ```bash
-pnpm install:plugins   # 安装到用户插件目录（<appData>/WorkStudio/data/plugins/installed/email）
+pnpm install:plugins        # dev profile（<appData>/WorkStudio Dev/data/plugins/installed/email）
+pnpm install:plugins:prod   # 正式 profile（<appData>/WorkStudio/data/plugins/installed/email）
+```
+
+`pnpm dev` 使用独立的 `WorkStudio Dev` profile，与安装包分开；本地开发默认装到 dev profile。若启动宿主时用 `--data-dir` 或 `WA_DATA_DIR` 指定了业务数据根，安装时用同样的值：
+
+```bash
+node scripts/install.mjs --data-dir <业务数据根>
 ```
 
 插件以目录形式加载，宿主只读取 `package.json`、命令描述与 `dist/`；源码、测试和 `node_modules` 不进入宿主。安装会覆盖同 id 的已有副本，完成后需重启 WorkStudio 使插件生效。

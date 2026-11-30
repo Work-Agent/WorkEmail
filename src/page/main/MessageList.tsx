@@ -46,7 +46,8 @@ interface MessageListProps {
   before: string
   unreadOnly: boolean
   hasAttachments: boolean
-  nextCursor?: { date: number; uid: number }
+  /** 本地还有分页，或服务器上还有更早的邮件可补。 */
+  hasMore: boolean
   syncing: boolean
   /** 当前文件夹进行中的正文同步；其他文件夹的任务不在这里显示。 */
   bodySync: BodySyncProgress | null
@@ -79,7 +80,7 @@ export function MessageList({
   before,
   unreadOnly,
   hasAttachments,
-  nextCursor,
+  hasMore,
   syncing,
   bodySync,
   bodyPlan,
@@ -414,7 +415,7 @@ export function MessageList({
 
       {items.length > 0 && (
         <div className="list-footer">
-          {nextCursor ? (
+          {hasMore ? (
             <button
               type="button"
               className="btn"

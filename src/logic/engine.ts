@@ -158,6 +158,8 @@ export class MailEngine {
   /** 同步进行中收到的 IDLE 通知，等本轮结束后补一次。 */
   private pendingInboxSync = new Set<string>()
   private readonly syncing = new Set<string>()
+  /** 页面“加载更多”正在向前补历史；与增量同步分开，避免干扰 IDLE 排队。 */
+  private readonly loadingMore = new Set<string>()
   private syncingAll = false
   /** 手动正文同步入口；由组合根注入 transport，避免反向依赖。 */
   private prefetchBody: ((ref: MailRef) => Promise<void>) | null = null
@@ -472,6 +474,55 @@ export class MailEngine {
     return outcomes
   }
 
+  /**
+   * 从服务器向前补一批历史邮件（页面“加载更多”）。
+   *
+   * 首次同步每个文件夹只拉最近 50 封；本地分页耗尽后，由用户主动触发
+   * 这一入口按需往前补，避免后台把大邮箱全部拉下来。只写本地索引，
+   * 不动同步游标，也不发 mail:new（历史邮件不是新邮件）。
+   */
+  async loadMoreHistory(
+    accountId: string,
+    folder: string,
+  ): Promise<{ added: number; hasMore: boolean }> {
+    if (this.disposed) throw new Error('邮件引擎已停止')
+    const account = this.accounts.get(accountId)
+    if (!account) throw new Error('邮件账号不存在')
+    if (!account.enabled) throw new Error('邮件账号已停用')
+    if (this.syncing.has(accountId)) {
+      throw new Error('该账号正在同步，请稍后再试')
+    }
+    if (this.loadingMore.has(accountId)) {
+      throw new Error('正在加载更多邮件')
+    }
+    this.loadingMore.add(accountId)
+    try {
+      const beforeUid = await this.store.minUid(accountId, folder)
+      if (beforeUid === null || beforeUid <= 1) {
+        return { added: 0, hasMore: false }
+      }
+      const connection = await this.connection(accountId)
+      if (!connection) throw new Error('账号不可用，请检查启用状态与密码')
+      const result = await backfillFolder(
+        connection,
+        this.store,
+        accountId,
+        folder,
+        beforeUid,
+        {
+          batchSize: HISTORY_BATCH_SIZE,
+          log: (message) => this.log(`[${account.label}] ${message}`),
+        },
+      )
+      return {
+        added: result.fetched,
+        hasMore: result.nextBeforeUid !== null,
+      }
+    } finally {
+      this.loadingMore.delete(accountId)
+    }
+  }
+
   /** 删除账号前先停掉连接与密码缓存；store 清理由随后的 reload 完成。 */
   stopAccount(accountId: string): void {
     this.cancelBodySync(accountId)
@@ -491,12 +542,14 @@ export class MailEngine {
     this.pendingInboxSync.delete(accountId)
   }
 
-  /** 为每个启用且有密码的账号维护一条 INBOX IDLE 监听连接。 */
+  /** 为每个启用、开启 IDLE 且有密码的账号维护一条 INBOX 监听连接。 */
   private syncWatchers(): void {
     if (this.disposed) return
     const wanted = new Set<string>()
     for (const account of this.accounts.values()) {
       if (!account.enabled) continue
+      // 缺省开启；账号设置里显式关闭后不再建立监听，已有的会被清理。
+      if (account.sync?.idle === false) continue
       const password = this.credentials.get(account.id)
       if (!password) continue
       wanted.add(account.id)
@@ -531,8 +584,8 @@ export class MailEngine {
 
   /**
    * 为每个启用且有密码的账号维护一个轮询定时器。间隔取账号的
-   * sync.intervalMinutes（5/10/30/60 分钟，缺省 5）。账号增删、间隔
-   * 修改或密码变化时由 refreshAccounts 触发重建。
+   * sync.intervalMinutes（5/10/30/60 分钟，缺省 5；0 表示永不轮询）。
+   * 账号增删、间隔修改或密码变化时由 refreshAccounts 触发重建。
    */
   private refreshPollers(): void {
     if (this.disposed) return
@@ -540,8 +593,11 @@ export class MailEngine {
     for (const account of this.accounts.values()) {
       if (!account.enabled) continue
       if (!this.credentials.get(account.id)) continue
+      const intervalMinutes = pollIntervalOf(account)
+      // 永不轮询：不加入 wanted，下方清理循环会移除已有的定时器。
+      if (intervalMinutes <= 0) continue
       wanted.add(account.id)
-      const intervalMs = pollIntervalOf(account) * 60_000
+      const intervalMs = intervalMinutes * 60_000
       const current = this.pollTimers.get(account.id)
       if (current && current.intervalMs === intervalMs) continue
       if (current) clearTimeout(current.timer)

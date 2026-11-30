@@ -4,6 +4,7 @@
 
 import {
   DEFAULT_POLL_INTERVAL_MINUTES,
+  NEVER_POLL,
   POLL_INTERVAL_MINUTES,
   type MailAccount,
 } from '../shared/types'
@@ -36,8 +37,10 @@ function port(value: unknown, fallback: number): number {
   return parsed
 }
 
-/** 校验轮询间隔（分钟）；不在可选值内时回落到默认值。 */
+/** 校验轮询间隔（分钟）；0 表示永不轮询，其他非法值回落到默认值。 */
 export function normalizePollInterval(value: unknown): number {
+  // 严格比较数字 0：null / undefined / '' 都应视为“未配置”，不能变成永不轮询。
+  if (value === NEVER_POLL) return NEVER_POLL
   const minutes = Number(value)
   return (POLL_INTERVAL_MINUTES as readonly number[]).includes(minutes)
     ? minutes
@@ -55,18 +58,21 @@ export function normalizeSyncConfig(
 ): MailAccount['sync'] | undefined {
   if (!value || typeof value !== 'object') return undefined
   const raw = value as Record<string, unknown>
-  const recentDays = Number(raw['recentDays'])
-  const intervalMinutes = Number(raw['intervalMinutes'])
-  const hasRecentDays = Number.isFinite(recentDays) && recentDays > 0
-  const hasInterval = Number.isFinite(intervalMinutes)
-  if (!hasRecentDays && !hasInterval) return undefined
+  const intervalRaw = raw['intervalMinutes']
+  const intervalMinutes = Number(intervalRaw)
+  const hasInterval =
+    intervalRaw !== undefined &&
+    intervalRaw !== null &&
+    intervalRaw !== '' &&
+    Number.isFinite(intervalMinutes)
+  // 缺省视为开启；只有显式 false 才写进配置，保持旧账号配置不变。
+  const idle = raw['idle'] === false ? false : undefined
+  if (!hasInterval && idle === undefined) return undefined
   return {
-    ...(hasRecentDays
-      ? { recentDays: Math.min(Math.trunc(recentDays), 3650) }
-      : {}),
     ...(hasInterval
       ? { intervalMinutes: normalizePollInterval(intervalMinutes) }
       : {}),
+    ...(idle === false ? { idle: false } : {}),
   }
 }
 

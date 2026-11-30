@@ -788,6 +788,9 @@ function DetailPage(): JSX.Element {
         onSaveDraft={(latestHtml) =>
           void composeSession.saveDraft(latestHtml)
         }
+        onSaveRemoteDraft={(latestHtml) =>
+          void composeSession.saveRemoteDraft(latestHtml)
+        }
         onDeleteDraft={() => void composeSession.deleteDraft()}
       />
     )
