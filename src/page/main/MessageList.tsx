@@ -39,6 +39,8 @@ interface MessageListProps {
   items: MailSummary[]
   loading: boolean
   error: string
+  /** 已发送/草稿列表：显示收件人而不是发件人。 */
+  showRecipients: boolean
   searching: boolean
   query: string
   from: string
@@ -73,6 +75,7 @@ export function MessageList({
   items,
   loading,
   error,
+  showRecipients,
   searching,
   query,
   from,
@@ -351,8 +354,17 @@ export function MessageList({
           >
             <div className="mail-row-main">
               <div className="mail-row-line">
-                <span className="mail-row-from">
-                  {item.from.name || item.from.addr}
+                <span
+                  className="mail-row-from"
+                  title={
+                    showRecipients
+                      ? recipientLabel(item)
+                      : item.from.name || item.from.addr
+                  }
+                >
+                  {showRecipients
+                    ? recipientLabel(item)
+                    : item.from.name || item.from.addr}
                 </span>
                 <span className="mail-row-date">{formatListDate(item.date)}</span>
               </div>
@@ -579,6 +591,12 @@ export function MessageList({
       )}
     </section>
   )
+}
+
+/** 已发送/草稿列出全部收件人；有姓名用姓名，没有姓名时退回地址。 */
+function recipientLabel(item: MailSummary): string {
+  if (item.to.length === 0) return '(无收件人)'
+  return item.to.map((address) => address.name || address.addr).join(', ')
 }
 
 function progressPercent(progress: BodySyncProgress): number {

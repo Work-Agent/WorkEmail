@@ -5,6 +5,7 @@
 
 import type { EmailAddress } from '../../../shared/types'
 import type {
+  ComposeAttachment,
   ComposeInlineImage,
   ComposeMode,
   ComposeState,
@@ -225,6 +226,36 @@ export function draftToCompose(draft: DraftRow): ComposeState {
 }
 
 /**
+ * 云端草稿：用服务器元数据与已清洗正文恢复写信内容。
+ * 正文里的内嵌图已由 markInlineCids 换成 data URL，可直接交给编辑器；
+ * attachments 由调用方从原邮件导出为临时 token。
+ */
+export function remoteDraftToCompose(
+  meta: MailMessageMeta,
+  body: MailBodyView,
+  accountId: string,
+  attachments: ComposeAttachment[] = [],
+): ComposeState {
+  return {
+    mode: 'new',
+    accountId,
+    to: formatAddressList(meta.to),
+    cc: formatAddressList(meta.cc),
+    bcc: formatAddressList(meta.bcc),
+    subject: meta.subject,
+    // 与本地草稿一致：优先 HTML；纯文本邮件先转义再包段落。
+    body: body.html ?? (body.text ? textToHtml(body.text) : ''),
+    attachments,
+    quoteImages: {},
+    ...(meta.inReplyTo ? { inReplyTo: meta.inReplyTo } : {}),
+    references: meta.references,
+    // 发送成功或再次存云端时据此清理服务器上的旧副本。
+    remoteDraftRef: meta.ref,
+    sessionKey: 0,
+  }
+}
+
+/**
  * 打开草稿时补齐引用块：
  * - htmlOmitted 的引用按 sourceRef 重新拉取正文并写回属性；
  * - 所有引用统一从源正文重建 cid → data URL 映射，供 NodeView 展示。
@@ -334,6 +365,14 @@ export function composeToSendInput(
   }
 }
 
+/**
+ * 页面侧宽松校验：只判断地址结构，最终 header 合法性仍由逻辑层把关。
+ * 用于回车把输入内容收成联系人卡片前的提示。
+ */
+export function isValidEmailAddress(addr: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr.trim())
+}
+
 /** 页面侧宽松解析；未闭合的地址保留，发送时由逻辑层拒绝。 */
 export function parseAddressText(text: string): EmailAddress[] {
   const result: EmailAddress[] = []
@@ -392,7 +431,9 @@ export function formatDateTime(value: number): string {
 
 export function fileNameOf(path: string): string {
   return path.split(/[/\\]/).filter(Boolean).pop() || '附件'
-}/** 纯文本 → 简单 HTML；所有内容先转义，避免把用户输入当标签。 */
+}
+
+/** 纯文本 → 简单 HTML；所有内容先转义，避免把用户输入当标签。 */
 export function textToHtml(text: string): string {
   return text
     .split(/\n{2,}/)

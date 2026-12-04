@@ -36,6 +36,7 @@ export interface PluginApi {
     "email.contacts.delete": { input: Record<string, never>; output: unknown };
     "email.contacts.touch": { input: Record<string, never>; output: unknown };
     "email.drafts.save": { input: Record<string, never>; output: unknown };
+    "email.drafts.compose": { input: { "account": string; "to"?: string; "cc"?: string; "bcc"?: string; "subject"?: string; "body"?: string; "text"?: string; "html"?: string; }; output: unknown };
     "email.drafts.saveRemote": { input: Record<string, never>; output: unknown };
     "email.drafts.list": { input: Record<string, never>; output: unknown };
     "email.drafts.get": { input: Record<string, never>; output: unknown };

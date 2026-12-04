@@ -29,6 +29,7 @@ import {
   composeFromMessage,
   draftToCompose,
   hydrateDraftQuotes,
+  remoteDraftToCompose,
 } from '../shared/compose/compose'
 import { useComposeSession } from '../shared/compose/useComposeSession'
 import { useToast } from '../shared/toast'
@@ -460,6 +461,11 @@ export function App(): JSX.Element {
       }
     },
     onDraftsChanged: loadDrafts,
+    // 云端草稿是服务器上的一封邮件；保存/替换后刷新文件夹计数与当前列表。
+    onRemoteDraftsChanged: async () => {
+      await loadState()
+      await loadList()
+    },
     onError: (text) => toast.error(text),
   })
   const compose = composeSession.compose
@@ -475,9 +481,12 @@ export function App(): JSX.Element {
 
   // 服务器总数大于已显示条数时，本地分页耗尽后仍可向前补历史。
   // 搜索模式只看本地 cursor，不把“加载更多”扩展到服务器。
-  const currentFolderTotal =
-    state?.folders[accountId]?.find((item) => item.name === folder)
-      ?.totalCount ?? 0
+  const currentFolderInfo = state?.folders[accountId]?.find(
+    (item) => item.name === folder,
+  )
+  const currentFolderTotal = currentFolderInfo?.totalCount ?? 0
+  // 已发送/草稿列表展示收件人；搜索结果跨文件夹，仍按发件人展示。
+  const showRecipients = !searchActive && isRecipientFolder(currentFolderInfo)
   const hasMore =
     Boolean(nextCursor) || (!searchActive && currentFolderTotal > items.length)
 
@@ -707,6 +716,14 @@ export function App(): JSX.Element {
 
   async function openMessage(item: MailSummary): Promise<void> {
     try {
+      // 云端草稿和本地草稿一致：列出的是未发送内容，点击应回到写信界面。
+      const folderInfo = state?.folders[item.accountId]?.find(
+        (entry) => entry.name === item.folder,
+      )
+      if (isDraftsFolder(folderInfo)) {
+        await openRemoteDraft(item)
+        return
+      }
       // 资源标签由宿主按 item.title 命名；用主题而不是 ref 作为标题。
       const workspaceId = workStudioBridge()?.workspaceId
       if (!workspaceId) throw new Error('请先打开一个工作区')
@@ -819,6 +836,8 @@ export function App(): JSX.Element {
     mode: 'reply' | 'replyAll' | 'forward',
   ): Promise<void> {
     try {
+      // 回复/转发默认用浮窗，保持轻量；需要时再切换到页面。
+      setComposeView('modal')
       const [meta, body] = await Promise.all([
         mailApi.message(item.ref),
         mailApi.body(item.ref, { markInlineCids: true }),
@@ -877,6 +896,8 @@ export function App(): JSX.Element {
       setPanel('settings')
       return
     }
+    // 新建写信默认铺满页面；回复/转发才默认浮窗。
+    setComposeView('inline')
     composeSession.open({
       mode: 'new',
       accountId: account.id,
@@ -900,6 +921,8 @@ export function App(): JSX.Element {
       setPanel('settings')
       return
     }
+    // 从联系人发起也是新建写信，默认铺满页面。
+    setComposeView('inline')
     composeSession.open({
       mode: 'new',
       accountId: account.id,
@@ -925,6 +948,33 @@ export function App(): JSX.Element {
     void loadDrafts()
   }
 
+  /**
+   * 云端草稿：把服务器上的草稿邮件还原成写信状态。
+   * 正文按阅读链路清洗并保留内嵌图；普通附件导出到临时区供再次发送。
+   */
+  async function openRemoteDraft(item: MailSummary): Promise<void> {
+    const account = accounts.find((entry) => entry.id === item.accountId)
+    if (!account) throw new Error('邮件账号不存在')
+    const [meta, body] = await Promise.all([
+      mailApi.message(item.ref),
+      mailApi.body(item.ref, { markInlineCids: true }),
+    ])
+    const exported = await exportForwardAttachments(meta)
+    // 继续编辑草稿属于写信场景，默认铺满页面。
+    setComposeView('inline')
+    composeSession.open(
+      remoteDraftToCompose(meta, body, account.id, exported.attachments),
+    )
+    setComposeOpen(true)
+    setDraftsView(false)
+    if (exported.failed > 0) {
+      showNotice(
+        'warning',
+        `有 ${exported.failed} 个附件导出失败，请在写信页重新添加`,
+      )
+    }
+  }
+
   async function openDraft(draft: DraftRow): Promise<void> {
     // 草稿只保存 cid；按 sourceRef 重新拉取正文，恢复引用图片与超限引用。
     let state = draftToCompose(draft)
@@ -935,6 +985,8 @@ export function App(): JSX.Element {
     } catch {
       // 引用恢复失败时按草稿内容打开，用户仍可编辑与发送。
     }
+    // 继续编辑本地草稿同样属于写信场景，默认铺满页面。
+    setComposeView('inline')
     composeSession.open(state)
     setComposeOpen(true)
     setDraftsView(false)
@@ -1126,6 +1178,7 @@ export function App(): JSX.Element {
             items={items}
             loading={listLoading}
             error={listError}
+            showRecipients={showRecipients}
             searching={searchActive}
             query={query}
             from={from}
@@ -1210,6 +1263,56 @@ function preferredFolder(folders: FolderInfo[] | undefined): string {
     (item) => item.name.toUpperCase() === 'INBOX',
   )
   return inbox?.name ?? folders[0]!.name
+}
+
+/** 已发送文件夹的常见名称；旧库还没写入 specialUse 时兜底。 */
+const SENT_FOLDER_NAMES = new Set([
+  'sent',
+  'sent items',
+  'sent messages',
+  'sent mail',
+  '已发送',
+  '已发送邮件',
+  '已发送箱',
+  '寄件备份',
+  '寄件備份',
+])
+
+/** 草稿文件夹的常见名称；旧库还没写入 specialUse 时兜底。 */
+const DRAFT_FOLDER_NAMES = new Set([
+  'drafts',
+  'draft',
+  '草稿',
+  '草稿箱',
+  '草稿夹',
+  '草稿夾',
+])
+
+/** 已发送/草稿的列表应显示收件人而不是发件人。 */
+function isRecipientFolder(folder: FolderInfo | undefined): boolean {
+  return isSentFolder(folder) || isDraftsFolder(folder)
+}
+
+function isSentFolder(folder: FolderInfo | undefined): boolean {
+  return specialUseOrName(folder, '\\Sent', SENT_FOLDER_NAMES)
+}
+
+/** 云端草稿邮件点开应进入写信界面。 */
+function isDraftsFolder(folder: FolderInfo | undefined): boolean {
+  return specialUseOrName(folder, '\\Drafts', DRAFT_FOLDER_NAMES)
+}
+
+function specialUseOrName(
+  folder: FolderInfo | undefined,
+  specialUse: string,
+  names: Set<string>,
+): boolean {
+  if (!folder) return false
+  if (folder.specialUse === specialUse) return true
+  const leaf = folder.delimiter
+    ? folder.name.split(folder.delimiter).pop()
+    : folder.name
+  return names.has((leaf ?? folder.name).toLowerCase())
 }
 
 /** mail:changed 是否来自已读、星标、移动、删除等邮件状态变化。 */

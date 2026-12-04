@@ -58,6 +58,8 @@ export interface MailSummary {
   uid: number
   subject: string
   from: EmailAddress
+  /** 收件人；已发送/草稿列表用它代替发件人展示。 */
+  to: EmailAddress[]
   date: number
   unread: boolean
   flagged: boolean
@@ -69,6 +71,8 @@ export interface FolderState {
   accountId: string
   name: string
   delimiter?: string
+  /** RFC 6154 SPECIAL-USE 标志，如 `\Sent`、`\Drafts`；服务器未提供时为空。 */
+  specialUse?: string
   uidValidity: number
   uidNext: number
   highestModseq?: number

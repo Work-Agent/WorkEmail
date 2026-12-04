@@ -1657,8 +1657,7 @@ select {
 }
 
 .contact-form-overlay,
-.settings-form-overlay,
-.compose-overlay {
+.settings-form-overlay {
   position: fixed;
   inset: 0;
   z-index: 100;
@@ -1728,6 +1727,43 @@ select {
 
 /* ─── 写信 ─────────────────────────────────────────────────────── */
 
+/*
+ * 悬浮写信窗：不做全屏遮罩，背后界面照常可操作；
+ * 拖动标题栏可移动位置，默认居中。
+ */
+.compose-float {
+  position: fixed;
+  z-index: 100;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  width: min(780px, calc(100vw - 32px));
+  transform: translate(-50%, -50%);
+}
+
+.compose-float.is-positioned {
+  transform: none;
+}
+
+.compose-float .compose-head {
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+
+.compose-float.is-dragging {
+  user-select: none;
+}
+
+/* 拖动期间铺满视口，接管指针事件，防止正文 iframe 截断拖动过程。 */
+.compose-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 99;
+  cursor: move;
+  user-select: none;
+}
+
 .compose-panel {
   display: flex;
   flex-direction: column;
@@ -1772,6 +1808,11 @@ select {
   gap: 2px;
 }
 
+/* 写信面板里的提示与字段左右对齐，不贴到面板边缘。 */
+.compose-panel > .notice {
+  margin: 10px 14px 0;
+}
+
 .compose-fields {
   display: flex;
   flex: none;
@@ -1803,17 +1844,101 @@ select {
   position: relative;
 }
 
-/* 地址框：多地址自动换行，超过约三行后在框内滚动。 */
+/* 地址框：已确认地址是卡片，末尾输入框继续添加；多行时在框内滚动。 */
 .compose-address-input {
-  height: auto;
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   min-height: 30px;
   max-height: 92px;
-  padding: 5px 9px;
+  padding: 3px 6px;
   overflow-y: auto;
-  resize: none;
-  font-family: inherit;
+  border: 1px solid var(--biz-border);
+  border-radius: 8px;
+  background: var(--biz-surface-input);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.compose-address-input:focus-within {
+  border-color: var(--biz-accent);
+}
+
+.compose-address-input.is-disabled {
+  opacity: 0.55;
+}
+
+.address-entry {
+  flex: 1 1 120px;
+  min-width: 120px;
+  height: 22px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--biz-text);
+  outline: none;
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.address-entry::placeholder {
+  color: var(--biz-text-muted);
+}
+
+/* 联系人卡片：浅色强调底，姓名太长时截断，完整地址放在 title。 */
+.address-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 2px 0 7px;
+  border-radius: 4px;
+  background: var(--biz-accent-dim);
+  color: var(--biz-accent);
+  font-size: 12px;
+}
+
+.address-chip.is-invalid {
+  background: color-mix(in srgb, var(--biz-danger) 14%, transparent);
+  color: var(--biz-danger);
+}
+
+.address-chip-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.address-chip-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.address-chip-action:hover {
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  opacity: 1;
+}
+
+.address-chip-action:disabled {
+  cursor: default;
+  opacity: 0.4;
 }
 
 .compose-cc-toggle {
@@ -2018,12 +2143,17 @@ select {
 }
 
 .compose-editor-surface {
+  display: flex;
   flex: 1;
+  flex-direction: column;
   min-height: 150px;
   overflow: auto;
 }
 
 .compose-editor-body {
+  /* 可编辑区域至少铺满编辑框：否则内容少时只有顶部一小块能点击聚焦，
+     下方会留出一片点不进去的空白。内容超出后仍由外层滚动。 */
+  flex: 1 0 auto;
   min-height: 150px;
   padding: 10px 11px;
   outline: none;
@@ -2288,7 +2418,7 @@ select {
 
 .compose-attachments {
   flex: none;
-  margin: 0 14px;
+  margin: 8px 14px 0;
   padding: 7px 9px;
   border: 1px dashed var(--biz-border);
   border-radius: 8px;
@@ -2313,8 +2443,8 @@ select {
 
 .compose-attach-list {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  flex-wrap: wrap;
+  gap: 4px;
   max-height: 108px;
   margin: 6px 0 0;
   padding: 0;
@@ -2324,8 +2454,11 @@ select {
 
 .compose-attach-item {
   display: flex;
+  flex: 0 0 220px;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding: 3px 6px;
   border-radius: 6px;
   background: var(--biz-surface-2);

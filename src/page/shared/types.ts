@@ -51,6 +51,8 @@ export interface FolderInfo {
   accountId: string
   name: string
   delimiter?: string
+  /** RFC 6154 SPECIAL-USE 标志，如 `\Sent`、`\Drafts`；服务器未提供时为空。 */
+  specialUse?: string
   uidValidity: number
   uidNext: number
   highestModseq?: number
@@ -77,6 +79,8 @@ export interface MailSummary {
   uid: number
   subject: string
   from: EmailAddress
+  /** 收件人；已发送/草稿列表用它代替发件人展示。 */
+  to: EmailAddress[]
   date: number
   unread: boolean
   flagged: boolean
@@ -230,6 +234,8 @@ export interface ComposeState {
   inReplyTo?: string
   references: string[]
   draftId?: string
+  /** 从云端草稿箱打开时的来源邮件引用；发送或再次存云端后清理旧副本。 */
+  remoteDraftRef?: string
   /** 每次 open 递增，用于重挂载 ComposePanel 与编辑器。 */
   sessionKey: number
 }

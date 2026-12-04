@@ -145,6 +145,36 @@
       "args": {}
     },
     {
+      "name": "email.drafts.compose",
+      "args": {
+        "account": {
+          "type": "string",
+          "required": true
+        },
+        "to": {
+          "type": "string"
+        },
+        "cc": {
+          "type": "string"
+        },
+        "bcc": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "html": {
+          "type": "string"
+        }
+      }
+    },
+    {
       "name": "email.drafts.saveRemote",
       "args": {}
     },

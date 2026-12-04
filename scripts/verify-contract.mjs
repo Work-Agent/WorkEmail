@@ -14,6 +14,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pluginRoot = root
 const PLUGIN_ID = 'email'
 
+/**
+ * 允许对助手开放的命令白名单。默认全部关闭；这里只放「写本地草稿」
+ * 这一条，发送、删除、账号修改等命令不得加入。
+ */
+const AGENT_EXPOSED = new Set(['email.drafts.compose'])
+
 let failed = 0
 
 function check(condition, message) {
@@ -95,9 +101,12 @@ if (contribution) {
       JSON.stringify(item.args ?? {}) === JSON.stringify(command.args ?? {}),
       `args 不一致：${name}`,
     )
+    const expected = AGENT_EXPOSED.has(name)
     check(
-      command.expose?.agent === false,
-      `插件命令应默认对助手关闭：${name}`,
+      (command.expose?.agent === true) === expected,
+      expected
+        ? `白名单命令应显式对助手开放：${name}`
+        : `插件命令应默认对助手关闭：${name}`,
     )
   }
 

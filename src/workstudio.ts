@@ -6,6 +6,7 @@
 
 import {
   definePlugin,
+  type ArgSpec,
   type PluginCommand,
 } from '@work-studio/sdk'
 import { EMAIL_COMMANDS, type EmailAction } from './logic/page-api'
@@ -17,13 +18,30 @@ import {
   requireRuntime,
 } from './runtime'
 
+// 助手只开放「写本地草稿」：发送、删除、移动等命令继续关闭。
+// 命令行只能传字符串，因此地址用逗号分隔、正文走 text/html 字段。
+const AGENT_COMMAND_ARGS: Record<string, Record<string, ArgSpec>> = {
+  'drafts.compose': {
+    account: { type: 'string', required: true },
+    to: { type: 'string' },
+    cc: { type: 'string' },
+    bcc: { type: 'string' },
+    subject: { type: 'string' },
+    // body 是正文主参数；text 保留为同义别名。
+    body: { type: 'string' },
+    text: { type: 'string' },
+    html: { type: 'string' },
+  },
+}
+
 const commands: Record<string, PluginCommand> = {}
 for (const [action, spec] of Object.entries(EMAIL_COMMANDS)) {
+  const agentExposed = action in AGENT_COMMAND_ARGS
   commands[`email.${action}`] = {
     summary: spec.summary,
-    args: {},
-    // 插件命令不向助手开放；邮件文本由资源适配器按需读取。
-    expose: { agent: false },
+    args: AGENT_COMMAND_ARGS[action] ?? {},
+    // 插件命令默认不向助手开放；邮件文本由资源适配器按需读取。
+    expose: { agent: agentExposed },
     run: async (input) =>
       requireRuntime().api[action as EmailAction](input),
   }

@@ -1162,6 +1162,36 @@ test('mail.remoteImages.load 只允许正文中的地址且默认不联网', asy
   }
 })
 
+test('mail.send：停用账号拒绝发送且不投递', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const harness = await setup({
+    accounts: [accountOf({ enabled: false, smtp })],
+  })
+  harness.secrets.data.set('account:acc-1:smtp', 'smtp-secret')
+  try {
+    await assert.rejects(
+      () =>
+        harness.api['mail.send']!({
+          accountId: 'acc-1',
+          to: [{ addr: 'to@example.com' }],
+          subject: '停用账号',
+          text: '正文',
+        }),
+      /邮件账号已停用/,
+    )
+    // 在进入 SMTP 之前就被拦下，不会有任何投递。
+    assert.equal(harness.deliveries.length, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('mail.send：SMTP 成功后 append 副本，Bcc 只进 envelope', async () => {
   const smtp = {
     host: 'smtp.example.com',
@@ -1473,6 +1503,81 @@ test('drafts.*：保存、列出、读取与删除', async () => {
     assert.equal(draftEvents, 2)
   } finally {
     await rm(attachDir, { recursive: true, force: true })
+    await cleanup(harness)
+  }
+})
+
+test('drafts.compose：助手用扁平字符串保存本地草稿', async () => {
+  const harness = await setup()
+  try {
+    const saved = (await harness.api['drafts.compose']!({
+      account: 'acc-1',
+      to: '张三 <zhang@example.com>, li@example.com；wang@example.com\nzhao@example.com',
+      cc: 'cc@example.com',
+      subject: '会议纪要',
+      body: '第一行\n第二行',
+    })) as {
+      id: string
+      accountId: string
+      to: Array<{ name?: string; addr: string }>
+      cc: Array<{ addr: string }>
+      subject: string
+    }
+    assert.equal(saved.accountId, 'acc-1')
+    assert.deepEqual(saved.to, [
+      { name: '张三', addr: 'zhang@example.com' },
+      { addr: 'li@example.com' },
+      { addr: 'wang@example.com' },
+      { addr: 'zhao@example.com' },
+    ])
+    assert.deepEqual(saved.cc, [{ addr: 'cc@example.com' }])
+    assert.equal(saved.subject, '会议纪要')
+
+    const got = (await harness.api['drafts.get']!({ id: saved.id })) as {
+      bodyText?: string
+    }
+    assert.equal(got.bodyText, '第一行\n第二行')
+
+    // 助手通常把 ls email:// 返回的账号 ref 原样传回。
+    const byRef = (await harness.api['drafts.compose']!({
+      account: 'email://acc-1',
+      subject: '按 ref 指定账号',
+      text: 'x',
+    })) as { accountId: string }
+    assert.equal(byRef.accountId, 'acc-1')
+
+    // 也接受邮箱地址定位账号，助手不必先记住 account id；
+    // text 是 body 的同义别名。
+    const byEmail = (await harness.api['drafts.compose']!({
+      account: 'me@example.com',
+      subject: '按邮箱指定账号',
+      text: '别名正文',
+    })) as { accountId: string; id: string }
+    assert.equal(byEmail.accountId, 'acc-1')
+    const alias = (await harness.api['drafts.get']!({ id: byEmail.id })) as {
+      bodyText?: string
+    }
+    assert.equal(alias.bodyText, '别名正文')
+
+    await assert.rejects(
+      async () => harness.api['drafts.compose']!({ body: 'x' }),
+      /缺少账号 id/,
+    )
+    // 未知参数必须报错：宿主会静默忽略未声明字段，不能让它存成空正文。
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.compose']!({
+          account: 'acc-1',
+          content: 'x',
+        }),
+      /未知参数：content/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.compose']!({ account: 'missing', text: 'x' }),
+      /邮件账号不存在/,
+    )
+  } finally {
     await cleanup(harness)
   }
 })

@@ -297,6 +297,95 @@ test('单库多账号隔离：列表、搜索与文件夹状态互不影响', as
   })
 })
 
+test('文件夹保留 SPECIAL-USE 标志；列表摘要带收件人', async () => {
+  await withStore(async ({ store }) => {
+    await store.syncAccounts([accountOf()])
+    await store.applyFolderSync(
+      batchOf('acc-1', '已发送', [
+        rowOf(1, {
+          folder: '已发送',
+          to: [{ name: '收件人甲', addr: 'to@example.com' }],
+        }),
+      ]),
+    )
+    await store.upsertFolder({
+      accountId: 'acc-1',
+      name: '已发送',
+      delimiter: '/',
+      specialUse: '\\Sent',
+      uidValidity: 100,
+      uidNext: 2,
+      totalCount: 1,
+      unreadCount: 0,
+    })
+    assert.equal(
+      (await store.getFolder('acc-1', '已发送'))?.specialUse,
+      '\\Sent',
+    )
+
+    const page = await store.listFolder('acc-1', '已发送')
+    assert.deepEqual(page.items[0]?.to, [
+      { name: '收件人甲', addr: 'to@example.com' },
+    ])
+
+    // 同步路径不传 specialUse，不能覆盖枚举时写入的标志。
+    await store.applyFolderSync(
+      batchOf('acc-1', '已发送', [rowOf(1, { folder: '已发送' })]),
+    )
+    assert.equal(
+      (await store.getFolder('acc-1', '已发送'))?.specialUse,
+      '\\Sent',
+    )
+  })
+})
+
+test('旧库 folders 表缺少 special_use 时自动补列', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'email-sqlite-'))
+  const seed = new DatabaseSync(join(dataDir, 'mail.db'))
+  seed.exec(`
+    CREATE TABLE accounts (
+      id TEXT PRIMARY KEY, label TEXT NOT NULL, email TEXT NOT NULL,
+      display_name TEXT, imap_host TEXT NOT NULL, imap_port INTEGER NOT NULL,
+      imap_tls INTEGER NOT NULL, smtp_host TEXT NOT NULL DEFAULT '',
+      smtp_port INTEGER NOT NULL DEFAULT 0, smtp_tls INTEGER NOT NULL DEFAULT 1,
+      save_copy INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE folders (
+      account_id TEXT NOT NULL, name TEXT NOT NULL, delimiter TEXT,
+      uid_validity INTEGER NOT NULL DEFAULT 0, uid_next INTEGER NOT NULL DEFAULT 0,
+      highest_modseq INTEGER, last_sync_at INTEGER,
+      total_count INTEGER NOT NULL DEFAULT 0, unread_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (account_id, name)
+    );
+    PRAGMA user_version = 3;
+  `)
+  seed.close()
+
+  const store = new SqliteMailStore({ dataDir, workerUrl: WORKER_URL })
+  await store.init()
+  try {
+    await store.syncAccounts([accountOf()])
+    await store.upsertFolder({
+      accountId: 'acc-1',
+      name: '已发送',
+      delimiter: '/',
+      specialUse: '\\Sent',
+      uidValidity: 1,
+      uidNext: 1,
+      totalCount: 0,
+      unreadCount: 0,
+    })
+    assert.equal(
+      (await store.getFolder('acc-1', '已发送'))?.specialUse,
+      '\\Sent',
+    )
+  } finally {
+    await store.close()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('removeAccount 级联文件夹/消息/附件，并显式删除联系人与草稿', async () => {
   await withStore(async ({ store }) => {
     const local = new LocalStore(store)
@@ -438,6 +527,11 @@ test('联系人 CRUD：账号隔离、模糊搜索、使用次数', async () => 
     assert.deepEqual(
       (await local.search('acc-1', 'alice')).map((item) => item.id),
       [alice.id],
+    )
+    assert.equal(
+      (await local.search('acc-1', 'bob')).length,
+      1,
+      '搜索包含全局联系人',
     )
 
     await local.touch(alice.id)

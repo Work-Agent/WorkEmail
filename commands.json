@@ -397,6 +397,43 @@
       }
     },
     {
+      "name": "email.drafts.compose",
+      "summary": "保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 用逗号分隔，body 为正文（text 同义），html 可选",
+      "args": {
+        "account": {
+          "type": "string",
+          "required": true
+        },
+        "to": {
+          "type": "string"
+        },
+        "cc": {
+          "type": "string"
+        },
+        "bcc": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "html": {
+          "type": "string"
+        }
+      },
+      "exitCodes": {
+        "ok": 0,
+        "failed": 1,
+        "invalid": 2,
+        "notFound": 3
+      }
+    },
+    {
       "name": "email.drafts.saveRemote",
       "summary": "保存草稿到服务器草稿箱",
       "args": {},

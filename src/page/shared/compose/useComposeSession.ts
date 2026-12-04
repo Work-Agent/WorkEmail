@@ -24,6 +24,8 @@ export interface ComposeSessionOptions {
   onSent?(result: MailSendResult): Promise<void> | void
   /** 草稿新增/删除后调用，用于刷新草稿列表。 */
   onDraftsChanged?(): Promise<void> | void
+  /** 云端草稿写入或替换后调用，用于刷新草稿文件夹列表。 */
+  onRemoteDraftsChanged?(): Promise<void> | void
   /** 发送/草稿操作失败时调用；页面用顶部 toast 同步提示。 */
   onError?(text: string): void
 }
@@ -112,6 +114,12 @@ export function useComposeSession(
       if (draftId) {
         await mailApi.drafts.remove(draftId).catch(() => undefined)
       }
+      // 云端草稿发送后永久删除原件，避免草稿箱里留下旧副本。
+      if (compose.remoteDraftRef) {
+        await mailApi
+          .remove([compose.remoteDraftRef], true)
+          .catch(() => undefined)
+      }
       setCompose(null)
       await options.onSent?.(result)
       return true
@@ -164,13 +172,37 @@ export function useComposeSession(
     setBusy(true)
     setNotice(null)
     try {
+      const previousRef = compose.remoteDraftRef
       const result = await mailApi.drafts.saveRemote(
         draftInputOf(compose, latestHtml),
       )
+      // 新副本已写入服务器，再清理旧草稿；每次保存都追加一封，
+      // 不清理会越存越多。服务器支持 UIDPLUS 时记住新副本，便于下次替换。
+      let cleanupFailed = false
+      if (previousRef) {
+        try {
+          await mailApi.remove([previousRef], true)
+        } catch {
+          cleanupFailed = true
+        }
+      }
+      const nextRef =
+        result.uid !== undefined
+          ? `email://${compose.accountId}/${encodeURIComponent(result.folder)}/${result.uid}`
+          : undefined
+      update({ remoteDraftRef: nextRef })
       setNotice({
-        type: 'ok',
-        text: `已存到云端草稿箱（${result.folder}）`,
+        type: cleanupFailed ? 'error' : 'ok',
+        text: cleanupFailed
+          ? `已存到云端草稿箱（${result.folder}），但旧草稿删除失败`
+          : `已存到云端草稿箱（${result.folder}）`,
       })
+      if (previousRef || nextRef) {
+        // 列表刷新失败不影响已经成功的云端保存。
+        await Promise.resolve(options.onRemoteDraftsChanged?.()).catch(
+          () => undefined,
+        )
+      }
     } catch (cause) {
       const text = `保存云端草稿失败：${describeError(cause)}`
       setNotice({ type: 'error', text })

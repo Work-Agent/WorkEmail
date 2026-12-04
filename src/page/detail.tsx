@@ -245,7 +245,7 @@ function imageSaveName(name: string, src: string): string {
  * 邮件里的 class/id 已在清洗阶段移除，只能依赖 blockquote 标签识别；
  * 识别不到时原样返回，不猜测，避免把普通排版折叠起来。
  */
-function wrapQuotedContent(html: string): string {
+function wrapQuotedContent(html: string, open = false): string {
   const parsed = new DOMParser().parseFromString(html, 'text/html')
   const quotes = Array.from(parsed.body.querySelectorAll('blockquote')).filter(
     (quote) => quote.parentElement?.closest('blockquote') === null,
@@ -255,6 +255,8 @@ function wrapQuotedContent(html: string): string {
 
   const details = parsed.createElement('details')
   details.className = 'mail-quote'
+  // 文档重建（如加载远程图片）时沿用用户当前的展开状态，避免引用被重新折叠。
+  if (open) details.setAttribute('open', '')
   const summary = parsed.createElement('summary')
   summary.className = 'mail-quote-toggle'
   const show = parsed.createElement('span')
@@ -300,6 +302,11 @@ function DetailPage(): JSX.Element {
   const [composeOpen, setComposeOpen] = useState(false)
   const [composeInline, setComposeInline] = useState(false)
   const frameRef = useRef<HTMLIFrameElement>(null)
+  // 页面侧记录的引用展开状态；srcdoc 重建时用来恢复，不参与 React 渲染。
+  const quoteOpenRef = useRef(false)
+  // srcdoc 只在正文变化时重建；构建时读取最新的主题作为初始样式。
+  const themeRef = useRef(theme)
+  themeRef.current = theme
 
   // 写信会话：与主页面共用同一套发送/草稿逻辑，但实例各自维护、互不干扰。
   const composeSession = useComposeSession({
@@ -379,9 +386,15 @@ function DetailPage(): JSX.Element {
             contentId?: unknown
             remoteUrl?: unknown
             width?: unknown
+            open?: unknown
           }
         | null
       if (!payload) return
+      if (payload.type === 'email-quote-state') {
+        // 记住引用块的展开状态：换主题不再重建文档；加载远程图片重建时也能恢复。
+        quoteOpenRef.current = Boolean(payload.open)
+        return
+      }
       if (payload.type === 'email-frame-height') {
         const height = Number(payload.height)
         if (!Number.isFinite(height) || height <= 0) return
@@ -408,8 +421,21 @@ function DetailPage(): JSX.Element {
       remoteData.size > 0
         ? applyRemoteImages(data.html, remoteData)
         : data.html
-    return mailDocument(wrapQuotedContent(html), theme)
-  }, [data?.html, theme, remoteData])
+    // 主题不在依赖里：切换主题由下面的 effect 发消息改 iframe 内样式表，
+    // 避免 srcDoc 变化导致整篇邮件重载、引用块被打回折叠状态。
+    return mailDocument(
+      wrapQuotedContent(html, quoteOpenRef.current),
+      themeRef.current,
+    )
+  }, [data?.html, remoteData])
+
+  // iframe 加载完成后同步一次主题；主题切换时只改文档内样式，不重载文档。
+  useEffect(() => {
+    frameRef.current?.contentWindow?.postMessage(
+      { type: 'email-theme', theme },
+      '*',
+    )
+  }, [theme])
 
   if (error) return <div className="page-error">{error}</div>
   if (!data) return <div className="page-loading">正在加载邮件…</div>
@@ -713,6 +739,8 @@ function DetailPage(): JSX.Element {
         }
       }
       composeSession.open(compose)
+      // 详情页里的回复/转发保持浮窗打开；需要铺满再手动切换。
+      setComposeInline(false)
       setComposeOpen(true)
     } catch (reason) {
       showNotice(
@@ -1091,6 +1119,13 @@ function DetailPage(): JSX.Element {
               title="邮件正文"
               srcDoc={srcDoc}
               style={{ height: `${frameHeight}px` }}
+              onLoad={() => {
+                // srcDoc 首次加载或重建后，把当前主题同步给文档内样式表。
+                frameRef.current?.contentWindow?.postMessage(
+                  { type: 'email-theme', theme },
+                  '*',
+                )
+              }}
             />
           ) : data.text ? (
             <pre className="text-body">{data.text}</pre>
@@ -1451,13 +1486,15 @@ const IFRAME_SCRIPT = `
   var lastHeight = 0;
   function report() {
     var body = document.body;
-    var root = document.documentElement;
-    var height = Math.max(
-      body ? body.scrollHeight : 0,
-      body ? body.offsetHeight : 0,
-      root ? root.scrollHeight : 0,
-      root ? root.offsetHeight : 0
-    );
+    // 只量 body：documentElement 的 scrollHeight 不小于 iframe 当前视口高度，
+    // 用它取最大值会导致引用收起后高度无法回落，留下与展开内容等高的空白。
+    var height = body
+      ? Math.max(
+          body.scrollHeight,
+          body.offsetHeight,
+          Math.ceil(body.getBoundingClientRect().height)
+        )
+      : 0;
     if (!height || Math.abs(height - lastHeight) <= 1) return;
     lastHeight = height;
     parent.postMessage({ type: 'email-frame-height', height: height }, '*');
@@ -1493,11 +1530,46 @@ const IFRAME_SCRIPT = `
     if (!/^(https?|mailto|tel):/i.test(href)) return;
     parent.postMessage({ type: 'email-open-link', url: href }, '*');
   }
+  // 主题热切换：父页面通过 postMessage 切换两套样式表，不重建文档，
+  // 因此引用块展开状态、滚动位置都不会丢。
+  function setTheme(theme) {
+    var light = document.getElementById('mail-theme-light');
+    var dark = document.getElementById('mail-theme-dark');
+    if (!light || !dark) return;
+    var isDark = theme === 'dark';
+    light.media = isDark ? 'not all' : 'all';
+    dark.media = isDark ? 'all' : 'not all';
+    report();
+  }
+  window.addEventListener('message', function (event) {
+    if (event.source !== parent) return;
+    var payload = event.data || {};
+    if (payload.type === 'email-theme') {
+      setTheme(payload.theme === 'dark' ? 'dark' : 'light');
+    }
+  });
   document.addEventListener('click', onClick, true);
   window.addEventListener('load', report);
   document.addEventListener('DOMContentLoaded', report);
   // 内联图片、字体晚于首帧加载时仍需要更新高度；load 不冒泡，用捕获阶段。
   document.addEventListener('load', report, true);
+  // 展开/收起引用块后 body 高度变化，立即重报一次（ResizeObserver 之外的保险）；
+  // 同时记下展开状态，父页面重建文档时恢复。
+  document.addEventListener('toggle', function (event) {
+    var target = event.target;
+    if (
+      target &&
+      target.tagName === 'DETAILS' &&
+      target.classList &&
+      target.classList.contains('mail-quote')
+    ) {
+      parent.postMessage(
+        { type: 'email-quote-state', open: !!target.open },
+        '*'
+      );
+    }
+    report();
+  }, true);
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(report).catch(function () {});
   }
@@ -1641,11 +1713,17 @@ function mailDocument(html: string, theme: Theme): string {
     "default-src 'none'; img-src data:; style-src 'unsafe-inline'; " +
     "script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; " +
     "form-action 'none'; base-uri 'none'"
-  const style = theme === 'dark' ? IFRAME_STYLE_DARK : IFRAME_STYLE_LIGHT
+  // 两套样式都写进文档，用 media 属性决定哪套生效。主题切换时父页面
+  // 只发消息切换 media，不重建 iframe；初始值按生成文档时的主题设置。
+  const dark = theme === 'dark'
+  const lightMedia = dark ? ' media="not all"' : ''
+  const darkMedia = dark ? '' : ' media="not all"'
   return (
     '<!doctype html><html><head><meta charset="utf-8">' +
     `<meta http-equiv="Content-Security-Policy" content="${csp}">` +
-    `<style>${style}</style></head><body>` +
+    `<style id="mail-theme-light"${lightMedia}>${IFRAME_STYLE_LIGHT}</style>` +
+    `<style id="mail-theme-dark"${darkMedia}>${IFRAME_STYLE_DARK}</style>` +
+    '</head><body>' +
     `<div class="mail-root">${html}</div>` +
     `<script>${IFRAME_SCRIPT}</script></body></html>`
   )

@@ -117,6 +117,12 @@ export const EMAIL_COMMANDS = {
   'contacts.delete': { summary: '删除联系人' },
   'contacts.touch': { summary: '更新联系人最近使用时间' },
   'drafts.save': { summary: '保存草稿' },
+  // 助手专用：命令行只能传字符串，这里把扁平字段转成草稿输入。
+  // 只落本地库、不发送；页面写信仍走 drafts.save。
+  'drafts.compose': {
+    summary:
+      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 用逗号分隔，body 为正文（text 同义），html 可选',
+  },
   'drafts.saveRemote': { summary: '保存草稿到服务器草稿箱' },
   'drafts.list': { summary: '列出草稿' },
   'drafts.get': { summary: '读取草稿' },
@@ -390,6 +396,9 @@ export function createEmailPageApi(
           accountId,
           name: entry.path,
           delimiter: entry.delimiter,
+          // RFC 6154 / XLIST 的标准标志；imapflow 在服务器未宣告扩展时
+          // 还会按已知的本地化文件夹名推断（specialUseSource = 'name'）。
+          ...(entry.specialUse ? { specialUse: entry.specialUse } : {}),
           uidValidity,
           uidNext,
           ...(status?.highestModseq
@@ -795,6 +804,8 @@ export function createEmailPageApi(
       const accountId = requireAccount(deps.engine, raw['accountId'])
       const account = deps.engine.account(accountId)
       if (!account) throw new Error('邮件账号不存在')
+      // 停用只影响宿主侧的同步与发送入口；密钥仍在本地，必须显式拦截。
+      if (!account.enabled) throw new Error('邮件账号已停用')
       if (!account.smtp) throw new Error('该账号未配置 SMTP 服务器')
       const password =
         (await deps.secrets
@@ -864,10 +875,13 @@ export function createEmailPageApi(
 
     'drafts.save': async (input): Promise<DraftView> => {
       const raw = objectOf(input)
-      const row = await deps.local.saveDraft(await draftInputOf(deps, raw))
-      // 详情页保存草稿时主界面仍在后台，必须通知它刷新草稿计数。
-      deps.notifyDraftsChanged?.()
-      return projectDraft(deps, row)
+      return saveLocalDraft(deps, await draftInputOf(deps, raw))
+    },
+
+    // 助手路径：不经过页面，也不要求窗口；直接写本地草稿箱。
+    'drafts.compose': async (input): Promise<DraftView> => {
+      const raw = objectOf(input)
+      return saveLocalDraft(deps, await draftInputOf(deps, composeDraftOf(deps, raw)))
     },
 
     'drafts.saveRemote': async (input): Promise<DraftRemoteResult> => {
@@ -1712,6 +1726,97 @@ async function projectDraft(
     })
   }
   return { ...row, attachments }
+}
+
+/** 草稿落库与通知：页面路径与助手路径共用。 */
+async function saveLocalDraft(
+  deps: EmailPageApiDeps,
+  draft: DraftInput,
+): Promise<DraftView> {
+  const row = await deps.local.saveDraft(draft)
+  // 详情页保存草稿时主界面仍在后台，必须通知它刷新草稿计数。
+  deps.notifyDraftsChanged?.()
+  return projectDraft(deps, row)
+}
+
+/** drafts.compose 接受的字段；ref 由命令行解析器自动带上。 */
+const COMPOSE_FIELDS = new Set([
+  'ref',
+  'account',
+  'to',
+  'cc',
+  'bcc',
+  'subject',
+  'body',
+  'text',
+  'html',
+])
+
+/**
+ * 助手入参 → 草稿输入：命令行只能传字符串，
+ * 这里把逗号分隔地址和 body/html 换成标准字段；页面不走这条路。
+ */
+function composeDraftOf(
+  deps: EmailPageApiDeps,
+  raw: Record<string, unknown>,
+): Record<string, unknown> {
+  // 宿主只校验声明过的参数，未知字段会被静默忽略。这里主动报错，
+  // 否则模型传 --content 之类会“成功”保存一封没有正文的草稿。
+  const unknown = Object.keys(raw).filter((key) => !COMPOSE_FIELDS.has(key))
+  if (unknown.length > 0) {
+    throw new Error(
+      `未知参数：${unknown.join('、')}；可用参数：account、to、cc、bcc、subject、body、text、html`,
+    )
+  }
+  return {
+    accountId: composeAccountOf(deps.engine, raw['account']),
+    to: composeAddressesOf(raw['to'], '收件人'),
+    cc: composeAddressesOf(raw['cc'], '抄送'),
+    bcc: composeAddressesOf(raw['bcc'], '密送'),
+    subject: raw['subject'],
+    // body 是主参数；text 保留为同义别名。
+    bodyText: raw['body'] ?? raw['text'],
+    bodyHtml: raw['html'],
+  }
+}
+
+/**
+ * 助手通常把 `ls email://` 返回的 `email://<accountId>` 原样传回来；
+ * 也接受裸账号 id 或邮箱地址。
+ */
+function composeAccountOf(engine: MailEngine, value: unknown): string {
+  const text = requireText(value, '缺少账号 id').trim()
+  const accountId = text.startsWith('email://')
+    ? text.slice('email://'.length).replace(/\/$/, '')
+    : text
+  if (engine.account(accountId)) return accountId
+  const byEmail = engine
+    .accountsList()
+    .find(
+      (account) => account.email.toLowerCase() === accountId.toLowerCase(),
+    )
+  if (byEmail) return byEmail.id
+  throw new Error('邮件账号不存在')
+}
+
+/** 逗号 / 分号 / 换行分隔；支持 `称呼 <addr>`。 */
+function composeAddressesOf(
+  value: unknown,
+  field: string,
+): EmailAddress[] {
+  if (value === undefined || value === null || value === '') return []
+  if (typeof value !== 'string') throw new Error(`${field}格式不正确`)
+  const items = value
+    .split(/[,;，；\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  if (items.length > 100) throw new Error(`${field}最多 100 个`)
+  return items.map((item) => {
+    const matched = item.match(/^(.*)<([^<>]+)>$/u)
+    if (!matched) return { addr: item }
+    const name = matched[1]!.trim().replace(/^["']|["']$/g, '')
+    return { ...(name ? { name } : {}), addr: matched[2]!.trim() }
+  })
 }
 
 async function draftInputOf(

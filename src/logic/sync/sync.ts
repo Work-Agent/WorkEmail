@@ -486,6 +486,8 @@ function summaryOf(input: SummaryInput): MessageRow {
   const from = addressesOf(envelope.from)
   const to = addressesOf(envelope.to)
   const cc = addressesOf(envelope.cc)
+  // ENVELOPE 含 Bcc；云端草稿再次打开时据此恢复密送地址。
+  const bcc = addressesOf(envelope.bcc)
   const date = epochOf(envelope.date) || epochOf(input.internalDate)
   const messageId = text(envelope.messageId)
   const inReplyTo = text(envelope.inReplyTo)
@@ -514,6 +516,7 @@ function summaryOf(input: SummaryInput): MessageRow {
     from,
     to,
     cc,
+    ...(bcc.length > 0 ? { bcc } : {}),
     date,
     size: input.size,
     flags: input.flags,

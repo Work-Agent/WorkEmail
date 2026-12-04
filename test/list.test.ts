@@ -62,6 +62,7 @@ function summaryOfRow(row: MessageRow, folder: string): MailSummary {
     uid: row.uid,
     subject: row.subject,
     from: row.from[0] ?? { addr: '' },
+    to: row.to,
     date: row.date,
     unread: row.unread,
     flagged: row.flags.includes('\\Flagged'),

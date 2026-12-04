@@ -550,6 +550,7 @@ function summaryOfRow(row: MessageRow): MailSummary {
     uid: row.uid,
     subject: row.subject,
     from: row.from[0] ?? { addr: '' },
+    to: row.to,
     date: row.date,
     unread: row.unread,
     flagged: row.flags.includes('\\Flagged'),

@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS folders (
   account_id     TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   name           TEXT NOT NULL,
   delimiter      TEXT,
+  -- RFC 6154 SPECIAL-USE 标志（\Sent、\Drafts 等）；可能为空。
+  special_use    TEXT,
   uid_validity   INTEGER NOT NULL DEFAULT 0,
   uid_next       INTEGER NOT NULL DEFAULT 0,
   highest_modseq INTEGER,
@@ -293,6 +295,8 @@ function openDatabase(dbPath: string): void {
       opened.exec('BEGIN IMMEDIATE')
       try {
         opened.exec(DDL_V1)
+        // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，单独兜底。
+        ensureFolderColumns(opened)
         // FTS5 不支持 ALTER TABLE ADD COLUMN；v2 → v3 增加了发件人与
         // 附件名列，必须先删旧表再按新结构全量回填。
         opened.exec('DROP TABLE IF EXISTS messages_fts')
@@ -311,6 +315,7 @@ function openDatabase(dbPath: string): void {
     } else {
       // 结构已就绪时仍执行 IF NOT EXISTS，容忍手工删表。
       opened.exec(DDL_V1)
+      ensureFolderColumns(opened)
       opened.exec(DDL_V2)
       ensureSearchIndex(opened)
     }
@@ -322,6 +327,14 @@ function openDatabase(dbPath: string): void {
       // 忽略。
     }
     throw error
+  }
+}
+
+/** 旧库的 folders 表没有 special_use 列；CREATE TABLE IF NOT EXISTS 不会补列。 */
+function ensureFolderColumns(conn: DatabaseSync): void {
+  const columns = conn.prepare('PRAGMA table_info(folders)').all()
+  if (!columns.some((row) => String(row['name']) === 'special_use')) {
+    conn.exec('ALTER TABLE folders ADD COLUMN special_use TEXT')
   }
 }
 
@@ -634,11 +647,13 @@ function upsertFolder(state: FolderState): null {
     .prepare(
       `
       INSERT INTO folders (
-        account_id, name, delimiter, uid_validity, uid_next, highest_modseq,
-        last_sync_at, total_count, unread_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        account_id, name, delimiter, special_use, uid_validity, uid_next,
+        highest_modseq, last_sync_at, total_count, unread_count
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, name) DO UPDATE SET
         delimiter = COALESCE(excluded.delimiter, folders.delimiter),
+        -- 只有文件夹枚举会带上 special_use；同步路径不传时不覆盖已有值。
+        special_use = COALESCE(excluded.special_use, folders.special_use),
         uid_validity = excluded.uid_validity,
         uid_next = excluded.uid_next,
         highest_modseq = COALESCE(excluded.highest_modseq, folders.highest_modseq),
@@ -652,6 +667,7 @@ function upsertFolder(state: FolderState): null {
       state.accountId,
       state.name,
       state.delimiter ?? null,
+      state.specialUse ?? null,
       state.uidValidity,
       state.uidNext,
       state.highestModseq ?? null,
@@ -710,12 +726,14 @@ function setFolderCounts(input: {
 
 function folderOfRow(row: Record<string, unknown>): FolderState {
   const delimiter = optionalStr(row['delimiter'])
+  const specialUse = optionalStr(row['special_use'])
   const highestModseq = optionalNum(row['highest_modseq'])
   const lastSyncAt = optionalNum(row['last_sync_at'])
   return {
     accountId: str(row['account_id']),
     name: str(row['name']),
     ...(delimiter !== undefined ? { delimiter } : {}),
+    ...(specialUse !== undefined ? { specialUse } : {}),
     uidValidity: num(row['uid_validity']),
     uidNext: num(row['uid_next']),
     ...(highestModseq !== undefined ? { highestModseq } : {}),
@@ -1136,8 +1154,9 @@ function updateFolderCounts(
 // ─── 行读取 ─────────────────────────────────────────────────────────
 
 const SUMMARY_COLUMNS = `messages.account_id, messages.folder, messages.uid,
-  messages.subject, messages.from_name, messages.from_addr, messages.date,
-  messages.flags, messages.unread, messages.has_attachments, messages.snippet`
+  messages.subject, messages.from_name, messages.from_addr, messages.to_json,
+  messages.date, messages.flags, messages.unread, messages.has_attachments,
+  messages.snippet`
 
 function summaryOfRow(row: Record<string, unknown>): MailSummary {
   const flags = flagsOf(row['flags'])
@@ -1154,6 +1173,7 @@ function summaryOfRow(row: Record<string, unknown>): MailSummary {
       ...(name !== undefined ? { name } : {}),
       addr,
     },
+    to: addressesOf(row['to_json']),
     date: num(row['date']),
     unread: num(row['unread']) === 1,
     flagged: flags.includes('\\Flagged'),

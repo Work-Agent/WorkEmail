@@ -8,8 +8,10 @@ import {
   draftToCompose,
   forwardSubject,
   hydrateDraftQuotes,
+  isValidEmailAddress,
   parseAddressText,
   quoteHeaderOf,
+  remoteDraftToCompose,
   replySubject,
   textToHtml,
 } from '../src/page/shared/compose/compose'
@@ -203,6 +205,15 @@ test('地址解析把换行当作分隔符', () => {
   )
 })
 
+test('页面侧邮箱校验只判断基本结构', () => {
+  assert.equal(isValidEmailAddress('alice@example.com'), true)
+  assert.equal(isValidEmailAddress('  bob@sub.example.cn  '), true)
+  assert.equal(isValidEmailAddress('alice@example'), false)
+  assert.equal(isValidEmailAddress('alice.example.com'), false)
+  assert.equal(isValidEmailAddress('a b@example.com'), false)
+  assert.equal(isValidEmailAddress(''), false)
+})
+
 test('textToHtml 先转义再换行，不注入标签', () => {
   assert.equal(
     textToHtml('<b>hi</b> & "x"\nline2'),
@@ -257,6 +268,44 @@ test('旧纯文本草稿转换为 HTML 后再进编辑器', () => {
     updatedAt: 1,
   }
   const compose = draftToCompose(draft)
+  assert.equal(
+    compose.body,
+    '<p>&lt;b&gt;不是标签&lt;/b&gt;<br>第二行</p>',
+  )
+})
+
+test('云端草稿恢复为写信状态：收件人、正文、附件与来源引用', () => {
+  const meta = metaOf({
+    ref: 'email://acc-1/Drafts/9',
+    folder: 'Drafts',
+    uid: 9,
+    bcc: [{ addr: 'secret@example.com' }],
+    inReplyTo: '<original@example.com>',
+  })
+  const compose = remoteDraftToCompose(
+    meta,
+    bodyOf({ html: '<p>云端<b>草稿</b></p>' }),
+    'acc-1',
+    [{ token: 'tmp:mail/att-1', name: 'a.pdf', size: 10 }],
+  )
+  assert.equal(compose.mode, 'new')
+  assert.equal(compose.accountId, 'acc-1')
+  assert.equal(compose.to, 'Me <me@example.com>, Bob <bob@example.com>')
+  assert.equal(compose.cc, 'Bob <bob@example.com>, Carol <carol@example.com>')
+  assert.equal(compose.bcc, 'secret@example.com')
+  assert.equal(compose.subject, '项目进展')
+  assert.equal(compose.body, '<p>云端<b>草稿</b></p>')
+  assert.equal(compose.attachments[0]!.name, 'a.pdf')
+  assert.equal(compose.inReplyTo, '<original@example.com>')
+  assert.deepEqual(compose.references, ['<root@example.com>'])
+  assert.equal(compose.remoteDraftRef, 'email://acc-1/Drafts/9')
+  assert.equal(compose.draftId, undefined)
+})
+
+test('云端草稿只有纯文本时转成 HTML 并转义', () => {
+  const body = bodyOf({ text: '<b>不是标签</b>\n第二行' })
+  delete body.html
+  const compose = remoteDraftToCompose(metaOf(), body, 'acc-1')
   assert.equal(
     compose.body,
     '<p>&lt;b&gt;不是标签&lt;/b&gt;<br>第二行</p>',
