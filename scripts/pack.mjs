@@ -7,7 +7,7 @@
 //   release/email-<version>.zip
 //   release/email-<version>.zip.sha256
 //
-// zip 根目录直接放 package.json + commands.json + dist/ + 许可证声明。
+// zip 根目录直接放 package.json + commands.json + dist/ + skills/ + 许可证声明。
 // 不包含源码、node_modules、测试或构建脚本。
 //
 // LICENSE 与 THIRD-PARTY-NOTICES.md 随包分发：MIT、BSD、ISC 等许可证
@@ -79,6 +79,12 @@ for (const file of ROOT_FILES) {
     throw new Error(`${PLUGIN_ID}: 缺少构建产物 ${file}`)
   }
 }
+for (const dir of ws.skills ?? []) {
+  const info = await stat(join(pkgRoot, dir, 'SKILL.md')).catch(() => null)
+  if (!info?.isFile()) {
+    throw new Error(`${PLUGIN_ID}: 缺少技能说明 ${dir}/SKILL.md`)
+  }
+}
 
 await rm(release, { recursive: true, force: true })
 await mkdir(release, { recursive: true })
@@ -100,6 +106,15 @@ for (const file of distFiles) {
   entries[`dist/${file}`] = new Uint8Array(
     await readFile(join(pkgRoot, 'dist', file)),
   )
+}
+// 技能随包分发：宿主按 workstudio.skills 相对插件根扫描。
+for (const dir of ws.skills ?? []) {
+  const files = await walk(join(pkgRoot, dir))
+  for (const file of files) {
+    entries[`${dir}/${file}`] = new Uint8Array(
+      await readFile(join(pkgRoot, dir, file)),
+    )
+  }
 }
 
 const zip = zipSync(entries, { level: 6 })

@@ -121,7 +121,7 @@ export const EMAIL_COMMANDS = {
   // 只落本地库、不发送；页面写信仍走 drafts.save。
   'drafts.compose': {
     summary:
-      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 用逗号分隔，body 为正文（text 同义），html 可选',
+      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 用逗号分隔，body 为正文（text 同义），html 可选，attachments 为工作区文件（file:// 地址，逗号分隔，最多 20 个）',
   },
   'drafts.saveRemote': { summary: '保存草稿到服务器草稿箱' },
   'drafts.list': { summary: '列出草稿' },
@@ -1750,6 +1750,7 @@ const COMPOSE_FIELDS = new Set([
   'body',
   'text',
   'html',
+  'attachments',
 ])
 
 /**
@@ -1765,7 +1766,7 @@ function composeDraftOf(
   const unknown = Object.keys(raw).filter((key) => !COMPOSE_FIELDS.has(key))
   if (unknown.length > 0) {
     throw new Error(
-      `未知参数：${unknown.join('、')}；可用参数：account、to、cc、bcc、subject、body、text、html`,
+      `未知参数：${unknown.join('、')}；可用参数：account、to、cc、bcc、subject、body、text、html、attachments`,
     )
   }
   return {
@@ -1777,6 +1778,8 @@ function composeDraftOf(
     // body 是主参数；text 保留为同义别名。
     bodyText: raw['body'] ?? raw['text'],
     bodyHtml: raw['html'],
+    // 附件已由命令层转成 { token, name, size }；这里只做格式校验。
+    attachments: raw['attachments'],
   }
 }
 

@@ -1577,6 +1577,35 @@ test('drafts.compose：助手用扁平字符串保存本地草稿', async () => 
         harness.api['drafts.compose']!({ account: 'missing', text: 'x' }),
       /邮件账号不存在/,
     )
+
+    // 附件：命令层把工作区文件换成 tmp: token，草稿保存后仍能投影出 token。
+    const attachment = await harness.files.stageBytes(
+      'report.txt',
+      new TextEncoder().encode('hello'),
+    )
+    const withAttachment = (await harness.api['drafts.compose']!({
+      account: 'acc-1',
+      subject: '带附件',
+      text: '见附件',
+      attachments: [{ token: attachment, name: 'report.txt', size: 5 }],
+    })) as {
+      attachments: Array<{ token: string; name?: string; size?: number }>
+    }
+    assert.equal(withAttachment.attachments.length, 1)
+    assert.equal(withAttachment.attachments[0]?.name, 'report.txt')
+    assert.equal(withAttachment.attachments[0]?.size, 5)
+    assert.match(withAttachment.attachments[0]?.token ?? '', /^tmp:/)
+
+    // 附件必须是 token 数组；命令行字符串在命令层转换，不能直接进 page-api。
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.compose']!({
+          account: 'acc-1',
+          text: 'x',
+          attachments: 'file:///tmp/report.txt',
+        }),
+      /附件参数不正确/,
+    )
   } finally {
     await cleanup(harness)
   }

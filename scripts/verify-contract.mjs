@@ -15,10 +15,13 @@ const pluginRoot = root
 const PLUGIN_ID = 'email'
 
 /**
- * 允许对助手开放的命令白名单。默认全部关闭；这里只放「写本地草稿」
- * 这一条，发送、删除、账号修改等命令不得加入。
+ * 允许对助手开放的命令白名单。默认全部关闭；发送、移动、账号修改等
+ * 命令不得加入。删除只允许「每次确认」（maxGrant: once），不能常驻授权。
  */
-const AGENT_EXPOSED = new Set(['email.drafts.compose'])
+const AGENT_COMMANDS = new Map([
+  ['email.drafts.compose', { maxGrant: undefined }],
+  ['email.mail.delete', { maxGrant: 'once' }],
+])
 
 let failed = 0
 
@@ -101,13 +104,21 @@ if (contribution) {
       JSON.stringify(item.args ?? {}) === JSON.stringify(command.args ?? {}),
       `args 不一致：${name}`,
     )
-    const expected = AGENT_EXPOSED.has(name)
+    const expected = AGENT_COMMANDS.get(name)
     check(
-      (command.expose?.agent === true) === expected,
+      (command.expose?.agent === true) === Boolean(expected),
       expected
         ? `白名单命令应显式对助手开放：${name}`
         : `插件命令应默认对助手关闭：${name}`,
     )
+    if (expected) {
+      check(
+        command.expose?.maxGrant === expected.maxGrant,
+        expected.maxGrant
+          ? `命令授权上限应为 ${expected.maxGrant}：${name}`
+          : `命令不应收紧授权上限：${name}`,
+      )
+    }
   }
 
   const adapter = contribution.resources?.mail

@@ -36,8 +36,8 @@ importers:
         specifier: ^3.34.0
         version: 3.34.0
       '@work-studio/sdk':
-        specifier: ^0.3.1
-        version: 0.3.1
+        specifier: 0.3.5
+        version: 0.3.5
       dompurify:
         specifier: ^3.4.18
         version: 3.4.18
@@ -832,8 +832,8 @@ packages:
     peerDependencies:
       vite: ^4.2.0 || ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0
 
-  '@work-studio/sdk@0.3.1':
-    resolution: {integrity: sha512-sMdU5NMJR0C0ZT99Sc78g5frwzxLgXYw/lL0PAH11Vc4Bm/lv/p/HJr1Vv9ThOS6bSu+O3i0OkVNpRq6Qly/yw==}
+  '@work-studio/sdk@0.3.5':
+    resolution: {integrity: sha512-8ymZlCzsGznoIqd45gvnYtkTVpaf75YzNdVm06jSAvobWcu/an2nufOcsbLaqNy+McIKDU+nGaA6JNVzG8nM+A==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -1892,7 +1892,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@work-studio/sdk@0.3.1': {}
+  '@work-studio/sdk@0.3.5': {}
 
   '@zone-eu/mailsplit@5.4.30':
     dependencies:

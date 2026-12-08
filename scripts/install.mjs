@@ -17,7 +17,7 @@
 // `WorkStudio Dev`，与安装包分开。用 --data-dir 指定启动宿主时的
 // `--data-dir` / `WA_DATA_DIR` 值即可对齐。
 //
-// 只复制清单、静态命令描述与 dist/；源码、node_modules、测试不进入宿主。
+// 只复制清单、静态命令描述、dist/ 与 skills/；源码、node_modules、测试不进入宿主。
 // 宿主按目录扫描插件，不需要 npm install；开发时重启宿主重新扫描即可。
 
 import {
@@ -143,5 +143,12 @@ for (const name of ROOT_FILES) {
 cpSync(join(pluginSource, 'dist'), join(pluginTarget, 'dist'), {
   recursive: true,
 })
+for (const dir of pkg.workstudio?.skills ?? []) {
+  const source = join(pluginSource, dir)
+  if (!existsSync(join(source, 'SKILL.md'))) {
+    throw new Error(`${PLUGIN_ID}: 缺少技能说明 ${dir}/SKILL.md`)
+  }
+  cpSync(source, join(pluginTarget, dir), { recursive: true })
+}
 console.log(`installed ${PLUGIN_ID}@${pkg.version} → ${pluginTarget}`)
 console.log('\n重启 WorkStudio 后生效。')

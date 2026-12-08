@@ -12,7 +12,7 @@
 // NUL 或 .. 逃逸都会被拒绝。
 
 import { createHash } from 'node:crypto'
-import { copyFile, lstat, mkdir } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, writeFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const TMP_PREFIX = 'tmp:'
@@ -46,6 +46,20 @@ export class EmailFiles {
       throw new Error('文件不在插件临时目录内')
     }
     return `${TMP_PREFIX}${rel}`
+  }
+
+  /**
+   * 助手附件：把宿主读到的字节落到 tempDir/agent，返回 tmp: token。
+   * 文件名只用于保留扩展名；显示名由草稿记录单独保存。
+   */
+  async stageBytes(name: string, bytes: Uint8Array): Promise<string> {
+    const extension = extname(basename(name)).slice(0, 16)
+    const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 32)
+    const directory = join(resolve(this.host.tempDir), 'agent')
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const target = join(directory, `${hash}${extension}`)
+    await writeFile(target, bytes, { mode: 0o600 })
+    return this.tokenForTempPath(target)
   }
 
   /** 读取 token：tmp: 由插件解析，in: 交给宿主；save: 不能当读取用。 */
