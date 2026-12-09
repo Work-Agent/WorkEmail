@@ -8,6 +8,7 @@ import sanitizeHtml from 'sanitize-html'
 import type {
   EmailInlineImage,
   EmailInlineImageSkipped,
+  PendingInlineImage,
   RemoteImage,
 } from '../../shared/types'
 import { cleanAlt, normalizeContentId } from './inline-image'
@@ -151,6 +152,8 @@ const ALLOWED_STYLES = {
 export interface SanitizeInput {
   inlineImages: EmailInlineImage[]
   inlineImagesSkipped: EmailInlineImageSkipped[]
+  /** 已选出、仍在拉取的内嵌图；渲染成加载占位，不当作缺失。 */
+  inlineImagesPending?: PendingInlineImage[]
   /** 写信引用需要知道 data URL 对应的 cid，用于归一化为 cid: 占位。 */
   markInlineCids?: boolean
 }
@@ -163,7 +166,9 @@ export interface SanitizedHtml {
 }
 
 const PLACEHOLDER_TEXT: Record<string, string> = {
-  over_budget: '图片超出加载预算，未显示',
+  pending: '图片加载中…',
+  over_budget: '超大图片，点击加载',
+  over_total: '图片较多，点击加载',
   unsafe_type: '图片类型不支持，未显示',
   pixel_bomb: '图片尺寸异常，未显示',
   missing: '图片不存在或引用已失效',
@@ -184,6 +189,11 @@ export function sanitizeEmailHtml(
   for (const item of options.inlineImagesSkipped) {
     if (!skipped.has(item.contentId)) skipped.set(item.contentId, item)
   }
+  const pendingIds = new Set(
+    (options.inlineImagesPending ?? []).map((item) =>
+      item.contentId.toLowerCase(),
+    ),
+  )
 
   const remoteImages: RemoteImage[] = []
   const seenRemote = new Set<string>()
@@ -289,6 +299,14 @@ export function sanitizeEmailHtml(
             return { tagName, attribs: cleaned }
           }
           const skip = skipped.get(contentId)
+          if (!skip && pendingIds.has(contentId.toLowerCase())) {
+            inlineImagesOmitted = true
+            delete cleaned['src']
+            cleaned['data-inline-cid'] = contentId
+            cleaned['data-inline-state'] = 'pending'
+            cleaned['alt'] = alt ?? PLACEHOLDER_TEXT['pending'] ?? '图片加载中'
+            return { tagName, attribs: cleaned }
+          }
           const reason = skip?.reason ?? 'missing'
           inlineImagesOmitted = true
           delete cleaned['src']

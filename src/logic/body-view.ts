@@ -9,6 +9,7 @@ import type {
   EmailBodyPayload,
   EmailInlineImageSkipped,
   MailHeader,
+  PendingInlineImage,
   RemoteImage,
 } from '../shared/types'
 import { sanitizeEmailHtml } from './mime/sanitize'
@@ -25,6 +26,8 @@ export interface EmailBodyView {
     alt?: string
   }>
   inlineImagesSkipped: EmailInlineImageSkipped[]
+  /** 正文先返回时尚未拉取的内嵌图；详情页据此继续逐张加载。 */
+  inlineImagesPending: PendingInlineImage[]
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]
@@ -41,10 +44,12 @@ export function bodyViewOf(
   options: BodyViewOptions = {},
 ): EmailBodyView {
   const body = payload.body
+  const pending = body.inlineImagesPending ?? []
   const sanitized = body.html
     ? sanitizeEmailHtml(body.html, {
         inlineImages: body.inlineImages ?? [],
         inlineImagesSkipped: body.inlineImagesSkipped ?? [],
+        ...(pending.length > 0 ? { inlineImagesPending: pending } : {}),
         markInlineCids: options.markInlineCids === true,
       })
     : null
@@ -64,8 +69,11 @@ export function bodyViewOf(
       ...(image.alt ? { alt: image.alt } : {}),
     })),
     inlineImagesSkipped: skipped,
+    inlineImagesPending: pending,
     inlineImagesOmitted:
-      skipped.length > 0 || sanitized?.inlineImagesOmitted === true,
+      skipped.length > 0 ||
+      pending.length > 0 ||
+      sanitized?.inlineImagesOmitted === true,
     attachments: Array.isArray(payload.attachments)
       ? payload.attachments
       : [],
@@ -74,12 +82,15 @@ export function bodyViewOf(
   }
 }
 
-/** part 只随 over_budget 条目保留。 */
+/** part 只随可点击加载的 over_budget / over_total 条目保留。 */
 function sanitizeSkipped(
   items: EmailInlineImageSkipped[],
 ): EmailInlineImageSkipped[] {
   return items.map((item) => {
-    if (item.reason !== 'over_budget' || !item.part) {
+    if (
+      (item.reason !== 'over_budget' && item.reason !== 'over_total') ||
+      !item.part
+    ) {
       const { part: _part, ...rest } = item
       return rest
     }

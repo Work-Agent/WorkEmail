@@ -223,7 +223,7 @@ test('声明超预算的内嵌图片不发起请求', async () => {
         part: '9',
         filename: 'big.png',
         contentType: 'image/png',
-        size: 3 * 1024 * 1024,
+        size: MAX_INLINE_IMAGE_BYTES + 1,
         encoding: 'base64',
         disposition: 'inline',
         contentId: 'big',
@@ -243,6 +243,225 @@ test('声明超预算的内嵌图片不发起请求', async () => {
   assert.equal(payload.body.inlineImagesSkipped![0].reason, 'over_budget')
   assert.equal(payload.body.inlineImagesSkipped![0].part, '9')
   assert.equal(payload.body.inlineImagesOmitted, true)
+})
+
+test('点击占位按需加载超预算内嵌图并写回正文缓存', async () => {
+  const summary = summaryOf({
+    uid: 17,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '9',
+        filename: 'big.png',
+        contentType: 'image/png',
+        size: MAX_INLINE_IMAGE_BYTES + 1,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'big',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:big">'))
+  client.parts.set('9', Buffer.from(PNG_BASE64))
+
+  const first = await transport.payloadOf(messageRef('acc-1', 'INBOX', 17))
+  assert.equal(first.body.inlineImagesSkipped?.[0].reason, 'over_budget')
+  const before = client.partQueries().length
+
+  const image = await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 17),
+    'big',
+  )
+  assert.match(image.dataUrl, /^data:image\/png;base64,/)
+  assert.equal(image.size, PNG_BYTES.byteLength)
+  assert.equal(image.cached, true)
+  assert.equal(client.partQueries().length, before + 1)
+
+  const cached = await store.readBody('acc-1', 'INBOX', 17, 100)
+  assert.equal(cached?.inlineImages?.[0].contentId, 'big')
+  assert.equal(cached?.inlineImagesSkipped, undefined)
+  assert.equal(cached?.inlineImagesOmitted, undefined)
+})
+
+test('正文先返回，内嵌图列入 pending 后逐张加载并写回缓存', async () => {
+  const summary = summaryOf({
+    uid: 19,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:pic" alt="配图">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  const fast = await transport.payloadFastOf(
+    messageRef('acc-1', 'INBOX', 19),
+  )
+  // 只发了正文 FETCH，图片留到后续逐张加载。
+  assert.ok(
+    !client.partQueries().flat().some((item) => item.key === '3'),
+  )
+  assert.equal(fast.body.inlineImages, undefined)
+  assert.deepEqual(fast.body.inlineImagesPending, [
+    {
+      contentId: 'pic',
+      part: '3',
+      contentType: 'image/png',
+      encoding: 'base64',
+      reportedSize: PNG_BYTES.byteLength,
+      alt: '配图',
+    },
+  ])
+
+  const pendingCache = await store.readBody('acc-1', 'INBOX', 19, 100)
+  assert.equal(pendingCache?.inlineImagesPending?.[0].contentId, 'pic')
+  assert.equal(pendingCache?.html, '<img src="cid:pic" alt="配图">')
+
+  const image = await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 19),
+    'pic',
+  )
+  assert.match(image.dataUrl, /^data:image\/png;base64,/)
+  assert.equal(image.cached, true)
+
+  const loadedCache = await store.readBody('acc-1', 'INBOX', 19, 100)
+  assert.equal(loadedCache?.inlineImages?.[0].contentId, 'pic')
+  assert.equal(loadedCache?.inlineImagesPending, undefined)
+
+  const reopened = await transport.payloadFastOf(
+    messageRef('acc-1', 'INBOX', 19),
+  )
+  assert.equal(reopened.body.inlineImagesPending, undefined)
+  assert.equal(reopened.body.inlineImages?.[0].contentId, 'pic')
+})
+
+test('资源 read 只取正文，不等待内嵌图', async () => {
+  const summary = summaryOf({
+    uid: 21,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<p>正文</p><img src="cid:pic">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 21))
+  // Item 只有纯文本与元数据，不依赖 HTML 或内嵌图。
+  assert.equal(items[0]?.type, 'email')
+  assert.equal(items[0]?.text, '正文')
+  // 首屏路径：图片留作 pending，避免占住 IMAP 队列拖慢详情页。
+  assert.ok(
+    !client.partQueries().flat().some((item) => item.key === '3'),
+  )
+  const cached = await store.readBody('acc-1', 'INBOX', 21, 100)
+  assert.equal(cached?.inlineImagesPending?.[0].contentId, 'pic')
+})
+
+test('完整读取遇到只拉了部分图片的缓存时会补齐并清空 pending', async () => {
+  const summary = summaryOf({
+    uid: 20,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:pic">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  await transport.payloadFastOf(messageRef('acc-1', 'INBOX', 20))
+  const payload = await transport.payloadOf(messageRef('acc-1', 'INBOX', 20))
+  assert.equal(payload.body.inlineImages?.[0].contentId, 'pic')
+  assert.equal(payload.body.inlineImagesPending, undefined)
+
+  const cached = await store.readBody('acc-1', 'INBOX', 20, 100)
+  assert.equal(cached?.inlineImages?.[0].contentId, 'pic')
+  assert.equal(cached?.inlineImagesPending, undefined)
+})
+
+test('按需加载图片缓存写入失败时仍返回图片并标记 cached=false', async () => {
+  const summary = summaryOf({
+    uid: 18,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '9',
+        filename: 'big.png',
+        contentType: 'image/png',
+        size: MAX_INLINE_IMAGE_BYTES + 1,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'big',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:big">'))
+  client.parts.set('9', Buffer.from(PNG_BASE64))
+  await transport.payloadOf(messageRef('acc-1', 'INBOX', 18))
+  store.write = async () => {
+    throw new Error('磁盘已满')
+  }
+
+  const image = await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 18),
+    'big',
+  )
+  assert.match(image.dataUrl, /^data:image\/png;base64,/)
+  assert.equal(image.cached, false)
 })
 
 test('实际返回超过 maxLength 的图片被丢弃并记录实际大小', async () => {
@@ -279,7 +498,7 @@ test('实际返回超过 maxLength 的图片被丢弃并记录实际大小', asy
   )
 })
 
-test('累计实际字节达到 5MB 后不再请求后续批次', async () => {
+test('累计实际字节达到 20MB 后不再请求后续批次', async () => {
   const padded = (bytes: number): Buffer => {
     const value = Buffer.alloc(bytes, 0)
     PNG_BYTES.copy(value)
@@ -312,7 +531,7 @@ test('累计实际字节达到 5MB 后不再请求后续批次', async () => {
     ),
   )
   for (const item of attachments) {
-    client.parts.set(item.part, padded(2 * 1024 * 1024))
+    client.parts.set(item.part, padded(5 * 1024 * 1024))
   }
 
   const payload = await transport.payloadOf(messageRef('acc-1', 'INBOX', 7))
@@ -327,7 +546,7 @@ test('累计实际字节达到 5MB 后不再请求后续批次', async () => {
   assert.equal(payload.body.inlineImages!.length, 4)
   assert.equal(payload.body.inlineImagesSkipped!.length, 1)
   assert.equal(payload.body.inlineImagesSkipped![0].part, '7')
-  assert.equal(payload.body.inlineImagesSkipped![0].reason, 'over_budget')
+  assert.equal(payload.body.inlineImagesSkipped![0].reason, 'over_total')
 })
 
 test('octet-stream 内嵌图按 magic bytes 判定：真图内联、非图拒绝', async () => {

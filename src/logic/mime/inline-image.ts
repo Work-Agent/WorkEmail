@@ -1,16 +1,18 @@
 // ─── 正文内嵌图片选择 ───────────────────────────────────────────────
 //
-// 只处理 HTML 实际引用的 cid: 图片；类型、单图、总量与数量都设预算。
+// 只处理 HTML 实际引用的 cid: 图片；类型、单图与总量设预算，不限制张数。
 // 这里只产出“要请求哪些 part”的清单与跳过原因，字节拉取在 transport。
 
 import type {
   AttachmentMeta,
   EmailInlineImageSkipped,
+  PendingInlineImage,
 } from '../../shared/types'
 
-export const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024
-export const MAX_INLINE_TOTAL_BYTES = 5 * 1024 * 1024
-export const MAX_INLINE_IMAGES = 20
+/** 单张自动加载上限。 */
+export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
+/** 单封邮件自动加载总量上限；超出部分转为可点击占位。 */
+export const MAX_INLINE_TOTAL_BYTES = 20 * 1024 * 1024
 export const MAX_ALT_LENGTH = 200
 
 export const INLINE_IMAGE_TYPES = new Set([
@@ -85,6 +87,34 @@ export function extractCidReferences(html: string): CidReference[] {
   return [...references.values()]
 }
 
+/** 选择结果 → 待加载条目；正文先返回、图片随后分批拉取时使用。 */
+export function pendingInlineImageOf(
+  candidate: InlineCandidate,
+): PendingInlineImage {
+  return {
+    contentId: candidate.contentId,
+    part: candidate.part,
+    contentType: candidate.contentType,
+    encoding: candidate.encoding,
+    reportedSize: candidate.reportedSize,
+    ...(candidate.alt ? { alt: candidate.alt } : {}),
+  }
+}
+
+/** 待加载条目 → 拉取候选；完整读取时补齐中间态缓存使用。 */
+export function inlineCandidateOf(
+  pending: PendingInlineImage,
+): InlineCandidate {
+  return {
+    contentId: pending.contentId,
+    part: pending.part,
+    contentType: pending.contentType,
+    encoding: pending.encoding,
+    reportedSize: pending.reportedSize,
+    ...(pending.alt ? { alt: pending.alt } : {}),
+  }
+}
+
 export function selectInlineImages(
   html: string | undefined,
   attachments: AttachmentMeta[],
@@ -144,17 +174,15 @@ export function selectInlineImages(
       })
       continue
     }
-    if (
-      candidates.length >= MAX_INLINE_IMAGES ||
-      totalBytes + attachment.size > MAX_INLINE_TOTAL_BYTES
-    ) {
+    if (totalBytes + attachment.size > MAX_INLINE_TOTAL_BYTES) {
+      // 单张不大但整封总量超了；与单张超限分开提示，避免"几百 K 也叫超大"。
       skipped.push({
         contentId: reference.contentId,
         part: attachment.part,
         contentType,
         size: attachment.size,
         ...(reference.alt ? { alt: reference.alt } : {}),
-        reason: 'over_budget',
+        reason: 'over_total',
       })
       continue
     }

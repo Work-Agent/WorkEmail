@@ -38,15 +38,16 @@ import {
   prepareOutgoingHtml,
   type PreparedOutgoing,
 } from '../shared/compose/outgoing'
-import type {
-  BodySyncPlan,
-  BodySyncProgress,
-  BodySyncScope,
-  ContactRow,
-  DraftRow,
-  FolderInfo,
-  MailState,
-  MailSummary,
+import {
+  isSmtpEnabled,
+  type BodySyncPlan,
+  type BodySyncProgress,
+  type BodySyncScope,
+  type ContactRow,
+  type DraftRow,
+  type FolderInfo,
+  type MailState,
+  type MailSummary,
 } from '../shared/types'
 
 const PAGE_SIZE = 50
@@ -874,7 +875,7 @@ export function App(): JSX.Element {
 
   function composeAccount(preferredId?: string) {
     const sendable = accounts.filter(
-      (account) => account.enabled && account.smtp,
+      (account) => account.enabled && isSmtpEnabled(account),
     )
     return (
       sendable.find((account) => account.id === preferredId) ??
@@ -892,7 +893,7 @@ export function App(): JSX.Element {
     }
     const account = composeAccount()
     if (!account) {
-      showNotice('error', '请先在设置中添加并启用一个配置了 SMTP 的账号')
+      showNotice('error', '请先在设置中添加并启用一个已开启 SMTP 发信的账号')
       setPanel('settings')
       return
     }
@@ -917,7 +918,7 @@ export function App(): JSX.Element {
   function composeToContact(contact: ContactRow): void {
     const account = composeAccount(contact.accountId)
     if (!account) {
-      showNotice('error', '请先在设置中添加并启用一个配置了 SMTP 的账号')
+      showNotice('error', '请先在设置中添加并启用一个已开启 SMTP 发信的账号')
       setPanel('settings')
       return
     }

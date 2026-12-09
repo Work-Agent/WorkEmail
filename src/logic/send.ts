@@ -12,7 +12,7 @@ import { lstat } from 'node:fs/promises'
 import { basename, isAbsolute, resolve, sep } from 'node:path'
 import { htmlToText } from 'html-to-text'
 import { createTransport, type SendMailOptions } from 'nodemailer'
-import type { EmailAddress, MailAccount } from '../shared/types'
+import { isSmtpEnabled, type EmailAddress, type MailAccount } from '../shared/types'
 import { INLINE_IMAGE_TYPES } from './mime/inline-image'
 import type { ImapConnection } from './sync/connection'
 
@@ -149,7 +149,9 @@ export async function sendMail(
   password: string,
   input: MailSendInput,
 ): Promise<MailSendResult> {
-  if (!account.smtp) throw new Error('该账号未配置 SMTP 服务器')
+  if (!isSmtpEnabled(account)) {
+    throw new Error('该账号未启用 SMTP 发信，请先在设置中启用')
+  }
   if (!password) throw new Error('请先填写 SMTP 密码')
   const smtp = account.smtp
   const normalized = await normalizeSend(deps, input)

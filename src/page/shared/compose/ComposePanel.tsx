@@ -27,7 +27,7 @@ import {
   X,
 } from 'lucide-react'
 import { formatSize, fileTokenOf } from '../../../shared/page-client'
-import type { EmailAddress } from '../../../shared/types'
+import { isSmtpEnabled, type EmailAddress } from '../../../shared/types'
 import { mailApi } from '../api'
 import {
   formatAddressList,
@@ -95,7 +95,7 @@ export function ComposePanel({
   const floatRef = useRef<HTMLDivElement>(null)
 
   const sendable = accounts.filter(
-    (account) => account.enabled && account.smtp,
+    (account) => account.enabled && isSmtpEnabled(account),
   )
 
   async function addFiles(files: FileList | File[]): Promise<void> {
@@ -220,14 +220,14 @@ export function ComposePanel({
     0,
   )
   const account = accounts.find((item) => item.id === compose.accountId)
-  // 与逻辑层 mail.send 保持一致：停用或未配置 SMTP 的账号不能发信。
-  const canSend = Boolean(account?.enabled && account.smtp)
+  // 与逻辑层 mail.send 保持一致：停用或未启用 SMTP 的账号不能发信。
+  const canSend = Boolean(account?.enabled && isSmtpEnabled(account))
   const sendHint = !account
     ? '邮件账号不存在'
     : !account.enabled
       ? '该账号已停用，请先在设置中启用'
-      : !account.smtp
-        ? '请先在设置中配置 SMTP 服务器'
+      : !isSmtpEnabled(account)
+        ? '请先在设置中启用 SMTP 服务器'
         : '发送'
   const noticeText = localError || notice?.text || ''
 
@@ -298,7 +298,11 @@ export function ComposePanel({
               (account ? (
                 <option value={account.id} disabled>
                   {account.label || account.email}
-                  {account.enabled ? '（未配置 SMTP）' : '（已停用）'}
+                  {!account.enabled
+                    ? '（已停用）'
+                    : account.smtp
+                      ? '（SMTP 已停用）'
+                      : '（未配置 SMTP）'}
                 </option>
               ) : (
                 <option value={compose.accountId}>

@@ -13,6 +13,7 @@ import type {
   EmailAddress,
   EmailInlineImageSkipped,
   MailHeader,
+  PendingInlineImage,
   RemoteImage,
 } from '../../shared/types'
 
@@ -25,13 +26,18 @@ export type {
   BodySyncScope,
 }
 
+export { isSmtpEnabled } from '../../shared/types'
+
 export interface AccountInfo {
   id: string
   label: string
   email: string
   displayName?: string
   imap: MailAccountEndpoint
-  smtp?: MailAccountEndpoint
+  smtp?: MailAccountEndpoint & {
+    /** 是否启用发信；缺省 true。关闭后配置仍保留，只是不能发信。 */
+    enabled?: boolean
+  }
   enabled: boolean
   /** intervalMinutes 为 0 表示永不轮询；idle 缺省为开启。 */
   sync?: { intervalMinutes?: number; idle?: boolean }
@@ -149,6 +155,8 @@ export interface MailBodyView {
     alt?: string
   }>
   inlineImagesSkipped: EmailInlineImageSkipped[]
+  /** 正文先返回时尚未拉取的内嵌图；详情页会继续逐张加载。 */
+  inlineImagesPending?: PendingInlineImage[]
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]

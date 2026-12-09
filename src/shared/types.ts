@@ -66,8 +66,38 @@ export interface EmailInlineImage {
   dataUrl: string
 }
 
+/**
+ * 正文先返回时已选出、尚未拉取的内嵌图片。
+ * 详情页据此逐张加载，缓存据此在下次打开时继续加载。
+ */
+export interface PendingInlineImage {
+  contentId: string
+  /** MIME part id，如 "2"、"3.1"。 */
+  part: string
+  contentType: string
+  /** transfer-encoding；取回原始 part 后按它解码。 */
+  encoding: string
+  /** BODYSTRUCTURE 报告大小（编码后）。 */
+  reportedSize: number
+  alt?: string
+}
+
+/** 用户点击正文占位后按需加载的单张内嵌图。 */
+export interface LoadedInlineImage {
+  contentId: string
+  contentType: string
+  /** 解码后字节数。 */
+  size: number
+  dataUrl: string
+  /** 是否已写回正文缓存；失败时仍可显示，但重开邮件需要重新加载。 */
+  cached: boolean
+}
+
 export type InlineImageSkipReason =
+  /** 单张超过上限。 */
   | 'over_budget'
+  /** 本封内嵌图总量超出预算；单张并不大。 */
+  | 'over_total'
   | 'unsafe_type'
   | 'pixel_bomb'
   | 'missing'
@@ -75,7 +105,7 @@ export type InlineImageSkipReason =
 
 export interface EmailInlineImageSkipped {
   contentId: string
-  /** 仅 over_budget 条目提供；供 P1 预览/保存。 */
+  /** 仅 over_budget / over_total 条目提供；供预览/保存与点击加载。 */
   part?: string
   contentType: string
   /** 报告大小；实际取回超限时取实际字节与报告值的较大者。 */
@@ -89,6 +119,7 @@ export interface EmailBody {
   text: string
   html?: string
   inlineImages?: EmailInlineImage[]
+  inlineImagesPending?: PendingInlineImage[]
   inlineImagesSkipped?: EmailInlineImageSkipped[]
   textTruncated: boolean
   htmlTruncated: boolean
@@ -169,14 +200,28 @@ export interface MailAccount {
     secure: boolean
     starttls: boolean
     login: string
+    /**
+     * 是否启用发信；缺省 true（兼容旧配置）。
+     * 关闭后配置与密码仍保留，只是不能发信。
+     */
+    enabled?: boolean
   }
   enabled: boolean
   sync?: {
-    /** 自动轮询间隔（分钟）；NEVER_POLL 表示不轮询，缺省 5。 */
+    /** 自动轮询间隔（分钟）；NEVER_POLL 表示不轮询，缺省 10。 */
     intervalMinutes?: number
     /** 是否保持 INBOX IDLE 实时监听；缺省 true。 */
     idle?: boolean
   }
+}
+
+/** 账号是否启用了 SMTP 发信；旧配置没有 enabled 字段时视为启用。 */
+export function isSmtpEnabled(
+  account: Pick<MailAccount, 'smtp'>,
+): account is Pick<MailAccount, 'smtp'> & {
+  smtp: NonNullable<MailAccount['smtp']>
+} {
+  return Boolean(account.smtp) && account.smtp?.enabled !== false
 }
 
 /** 自动轮询间隔可选值（分钟）；账号设置下拉与逻辑层校验共用。 */
@@ -186,7 +231,7 @@ export const POLL_INTERVAL_MINUTES = [5, 10, 30, 60] as const
 export const NEVER_POLL = 0
 
 /** 旧配置没有 intervalMinutes 时的默认轮询间隔（分钟）。 */
-export const DEFAULT_POLL_INTERVAL_MINUTES = 5
+export const DEFAULT_POLL_INTERVAL_MINUTES = 10
 
 export type PollIntervalMinutes =
   | (typeof POLL_INTERVAL_MINUTES)[number]
@@ -199,6 +244,8 @@ export interface CachedBody {
   text: string
   html?: string
   inlineImages?: EmailInlineImage[]
+  /** 正文已先缓存、但图片尚未拉完；存在时完整读取需要先补齐。 */
+  inlineImagesPending?: PendingInlineImage[]
   inlineImagesSkipped?: EmailInlineImageSkipped[]
   textTruncated: boolean
   htmlTruncated: boolean

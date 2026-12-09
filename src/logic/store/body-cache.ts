@@ -111,6 +111,9 @@ export class BodyCache implements BodyCacheLike {
         ...(Array.isArray(parsed.inlineImages)
           ? { inlineImages: parsed.inlineImages }
           : {}),
+        ...(Array.isArray(parsed.inlineImagesPending)
+          ? { inlineImagesPending: parsed.inlineImagesPending }
+          : {}),
         ...(Array.isArray(parsed.inlineImagesSkipped)
           ? { inlineImagesSkipped: parsed.inlineImagesSkipped }
           : {}),

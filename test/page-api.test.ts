@@ -486,7 +486,13 @@ async function setup(
     engine: engine as unknown as EmailPageApiDeps['engine'],
     store,
     local,
-    body: { payload: async () => payload },
+    body: {
+      payload: async () => payload,
+      payloadFast: async () => payload,
+      loadInlineImage: async () => {
+        throw new Error('测试未实现内嵌图片按需加载')
+      },
+    },
     bodyCache: store,
     dataDir,
     tempDir,

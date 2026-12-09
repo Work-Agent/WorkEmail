@@ -42,6 +42,7 @@ import {
 import type {
   EmailInlineImageSkipped,
   MailHeader,
+  PendingInlineImage,
   RemoteImage,
 } from '../shared/types'
 import {
@@ -54,6 +55,7 @@ import {
 } from '../shared/page-client'
 import {
   INLINE_IMAGE_TYPES,
+  normalizeContentId,
   normalizeImageType,
 } from '../logic/mime/inline-image'
 import { parseEmailRef } from '../logic/ref'
@@ -68,12 +70,13 @@ import {
 } from './shared/compose/outgoing'
 import { useComposeSession } from './shared/compose/useComposeSession'
 import { ToastProvider, useToast } from './shared/toast'
-import type {
-  AccountInfo,
-  AttachmentMeta,
-  MailBodyView,
-  MailMessageMeta,
-  MailState,
+import {
+  isSmtpEnabled,
+  type AccountInfo,
+  type AttachmentMeta,
+  type MailBodyView,
+  type MailMessageMeta,
+  type MailState,
 } from './shared/types'
 import './styles.css'
 
@@ -85,6 +88,7 @@ interface EmailDetailData {
   html?: string
   htmlOmitted?: 'too_large' | 'offline'
   inlineImagesSkipped?: EmailInlineImageSkipped[]
+  inlineImagesPending?: PendingInlineImage[]
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]
@@ -140,6 +144,33 @@ function applyRemoteImages(
     // 保留原始地址：图片查看器保存时交给逻辑层核对并取名称。
     image.setAttribute('data-remote-url', source)
     image.removeAttribute('data-remote-src')
+    changed = true
+  }
+  return changed ? parsed.body.innerHTML : html
+}
+
+/**
+ * 把已加载的内嵌图补丁应用到正文。iframe 重建时用：
+ * 已显示的图片不会因为 remoteData 等变化退回占位。
+ */
+function applyInlinePatches(
+  html: string,
+  patches: Map<string, string>,
+): string {
+  if (patches.size === 0) return html
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  let changed = false
+  for (const image of parsed.querySelectorAll('img[data-inline-state]')) {
+    const cid = normalizeContentId(
+      image.getAttribute('data-inline-cid') ?? '',
+    ).toLowerCase()
+    const dataUrl = patches.get(cid)
+    if (!cid || !dataUrl) continue
+    image.setAttribute('src', dataUrl)
+    image.removeAttribute('data-inline-state')
+    if (image.getAttribute('alt') === '图片加载中…') {
+      image.removeAttribute('alt')
+    }
     changed = true
   }
   return changed ? parsed.body.innerHTML : html
@@ -281,6 +312,8 @@ function DetailPage(): JSX.Element {
   const [flags, setFlags] = useState<string[]>([])
   const toast = useToast()
   const [busy, setBusy] = useState<string | null>(null)
+  // 正文占位图是并发可点的，用计数显示“正在加载图片…”。
+  const [inlineLoading, setInlineLoading] = useState(0)
   const [invalidated, setInvalidated] = useState(false)
   const [moveOpen, setMoveOpen] = useState(false)
   const [folders, setFolders] = useState<Array<{ name: string }>>([])
@@ -307,6 +340,15 @@ function DetailPage(): JSX.Element {
   // srcdoc 只在正文变化时重建；构建时读取最新的主题作为初始样式。
   const themeRef = useRef(theme)
   themeRef.current = theme
+  // 消息监听只注册一次，点击占位加载时从这里取最新正文与引用。
+  const dataRef = useRef<EmailDetailData | null>(null)
+  dataRef.current = data
+  // 同一张图正在加载时忽略重复点击；成功后由新的正文替换占位。
+  const inlineLoadingRef = useRef(new Set<string>())
+  // 每封邮件只启动一轮自动补图；正文更新不会重启队列。
+  const autoInlineStartedRef = useRef(false)
+  // 已加载图片的数据；逐张替换 iframe 内的占位，不重建整篇正文。
+  const inlinePatchesRef = useRef(new Map<string, string>())
 
   // 写信会话：与主页面共用同一套发送/草稿逻辑，但实例各自维护、互不干扰。
   const composeSession = useComposeSession({
@@ -335,8 +377,11 @@ function DetailPage(): JSX.Element {
       setError('缺少邮件引用：请从 WorkStudio 资源面板或侧栏列表打开邮件')
       return
     }
+    // 正文先显示；正文里的内嵌图以 pending 占位，随后逐张加载。
+    autoInlineStartedRef.current = false
+    inlinePatchesRef.current = new Map()
     Promise.all([
-      mailApi.body(ref, { markInlineCids: true }),
+      mailApi.bodyFast(ref, { markInlineCids: true }),
       mailApi.message(ref),
     ])
       .then(([body, meta]) => {
@@ -348,6 +393,7 @@ function DetailPage(): JSX.Element {
           ...(body.html ? { html: body.html } : {}),
           ...(body.htmlOmitted ? { htmlOmitted: body.htmlOmitted } : {}),
           inlineImagesSkipped: body.inlineImagesSkipped,
+          inlineImagesPending: body.inlineImagesPending,
           inlineImagesOmitted: body.inlineImagesOmitted,
           attachments: body.attachments,
           remoteImages: body.remoteImages,
@@ -370,6 +416,91 @@ function DetailPage(): JSX.Element {
         setError(describeError(reason))
       })
   }, [ref])
+
+  // 正文已显示后，逐张补齐首屏未拉取的内嵌图。两路并发：
+  // 既能看到图片逐步出现，也不至于串行等所有往返。
+  useEffect(() => {
+    const current = data
+    const pending = current?.inlineImagesPending ?? []
+    if (!current || autoInlineStartedRef.current || pending.length === 0) {
+      return
+    }
+    autoInlineStartedRef.current = true
+    const queue = [...pending]
+    let next = 0
+
+    const loadOne = async (item: PendingInlineImage): Promise<void> => {
+      const key = normalizeContentId(item.contentId).toLowerCase()
+      if (inlineLoadingRef.current.has(key)) return
+      inlineLoadingRef.current.add(key)
+      try {
+        const image = await mailApi.inlineImage.load({
+          ref: current.ref,
+          contentId: item.contentId,
+        })
+        const loadedKey = normalizeContentId(image.contentId).toLowerCase()
+        // 只原位替换 iframe 里的占位；正文不重建，滚动位置不丢。
+        inlinePatchesRef.current.set(loadedKey, image.dataUrl)
+        frameRef.current?.contentWindow?.postMessage(
+          {
+            type: 'email-inline-image',
+            contentId: image.contentId,
+            dataUrl: image.dataUrl,
+          },
+          '*',
+        )
+        setData((prev) => {
+          if (!prev) return prev
+          const rest = (prev.inlineImagesPending ?? []).filter(
+            (pending) =>
+              normalizeContentId(pending.contentId).toLowerCase() !==
+              loadedKey,
+          )
+          return {
+            ...prev,
+            inlineImagesPending: rest.length > 0 ? rest : undefined,
+            inlineImagesOmitted:
+              rest.length > 0 || (prev.inlineImagesSkipped?.length ?? 0) > 0,
+          }
+        })
+        // 自动补图不提示缓存写失败；重开邮件会再试一次。
+      } catch {
+        frameRef.current?.contentWindow?.postMessage(
+          {
+            type: 'email-inline-load-failed',
+            contentId: item.contentId,
+            state: 'fetch_failed',
+          },
+          '*',
+        )
+        setData((prev) => {
+          if (!prev) return prev
+          const failedKey = normalizeContentId(item.contentId).toLowerCase()
+          const rest = (prev.inlineImagesPending ?? []).filter(
+            (pending) =>
+              normalizeContentId(pending.contentId).toLowerCase() !==
+              failedKey,
+          )
+          return {
+            ...prev,
+            inlineImagesPending: rest.length > 0 ? rest : undefined,
+            inlineImagesOmitted: true,
+          }
+        })
+      } finally {
+        inlineLoadingRef.current.delete(key)
+      }
+    }
+
+    const worker = async (): Promise<void> => {
+      while (next < queue.length) {
+        const item = queue[next]
+        next += 1
+        if (item) await loadOne(item)
+      }
+    }
+    void Promise.all([worker(), worker()])
+  }, [data])
 
   useEffect(() => {
     const onMessage = (event: MessageEvent): void => {
@@ -401,6 +532,73 @@ function DetailPage(): JSX.Element {
         setFrameHeight(Math.min(Math.max(Math.round(height), 120), 30_000))
         return
       }
+      if (payload.type === 'email-load-inline-image') {
+        const contentId = normalizeContentId(
+          String(payload.contentId ?? ''),
+        )
+        const current = dataRef.current
+        if (!contentId || !current) return
+        const key = contentId.toLowerCase()
+        if (inlineLoadingRef.current.has(key)) return
+        inlineLoadingRef.current.add(key)
+        setInlineLoading((count) => count + 1)
+        void mailApi.inlineImage
+          .load({ ref: current.ref, contentId })
+          .then((image) => {
+            const loadedKey = normalizeContentId(
+              image.contentId,
+            ).toLowerCase()
+            inlinePatchesRef.current.set(loadedKey, image.dataUrl)
+            frameRef.current?.contentWindow?.postMessage(
+              {
+                type: 'email-inline-image',
+                contentId: image.contentId,
+                dataUrl: image.dataUrl,
+              },
+              '*',
+            )
+            setData((prev) => {
+              if (!prev) return prev
+              const skipped = (prev.inlineImagesSkipped ?? []).filter(
+                (item) =>
+                  normalizeContentId(item.contentId).toLowerCase() !==
+                  loadedKey,
+              )
+              const pending = (prev.inlineImagesPending ?? []).filter(
+                (item) =>
+                  normalizeContentId(item.contentId).toLowerCase() !==
+                  loadedKey,
+              )
+              return {
+                ...prev,
+                inlineImagesSkipped: skipped,
+                inlineImagesPending: pending.length > 0 ? pending : undefined,
+                inlineImagesOmitted: skipped.length > 0 || pending.length > 0,
+              }
+            })
+            if (!image.cached) {
+              toast.warning(
+                '图片已显示，但未能写入正文缓存；重开邮件需要重新加载',
+              )
+            }
+          })
+          .catch((reason: unknown) => {
+            frameRef.current?.contentWindow?.postMessage(
+              {
+                type: 'email-inline-load-failed',
+                contentId,
+                state: 'fetch_failed',
+              },
+              '*',
+            )
+            toast.error(`加载图片失败：${describeError(reason)}`)
+          })
+          .finally(() => {
+            inlineLoadingRef.current.delete(key)
+            setInlineLoading((count) => Math.max(0, count - 1))
+          })
+        return
+      }
       if (payload.type === 'email-open-image') {
         const image = viewerImageOf(payload)
         if (image) setViewer(image)
@@ -413,14 +611,16 @@ function DetailPage(): JSX.Element {
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [])
+  }, [toast])
 
   const srcDoc = useMemo(() => {
     if (!data?.html) return ''
-    const html =
+    const html = applyInlinePatches(
       remoteData.size > 0
         ? applyRemoteImages(data.html, remoteData)
-        : data.html
+        : data.html,
+      inlinePatchesRef.current,
+    )
     // 主题不在依赖里：切换主题由下面的 effect 发消息改 iframe 内样式表，
     // 避免 srcDoc 变化导致整篇邮件重载、引用块被打回折叠状态。
     return mailDocument(
@@ -442,16 +642,30 @@ function DetailPage(): JSX.Element {
 
   const attachments = data.attachments.filter((item) => !item.isInline)
   const flagged = flags.includes('\\Flagged')
-  const skippedImages: AttachmentAction[] = (
-    data.inlineImagesSkipped ?? []
-  )
-    .filter((item) => item.reason === 'over_budget' && item.part)
-    .map((item) => ({
-      part: item.part!,
-      filename: item.alt || `内嵌图片-${item.part}`,
-      contentType: item.contentType,
-      size: item.size,
-    }))
+  const skippedImages = data.inlineImagesSkipped ?? []
+  // 同一 cid 可能在正文里引用多次，按图片去重后再提示数量。
+  const overBudgetIds = new Set<string>()
+  const overTotalIds = new Set<string>()
+  const unsupportedIds = new Set<string>()
+  for (const item of skippedImages) {
+    const id = normalizeContentId(item.contentId).toLowerCase()
+    if (item.reason === 'over_budget') overBudgetIds.add(id)
+    else if (item.reason === 'over_total') overTotalIds.add(id)
+    else unsupportedIds.add(id)
+  }
+  // 单张超大与整封总量超出都可在正文原位点击加载；其余是类型或内容校验未通过。
+  const overBudgetImages = overBudgetIds.size
+  const overTotalImages = overTotalIds.size
+  const clickableImages = overBudgetImages + overTotalImages
+  const unsupportedImages = unsupportedIds.size
+  const budgetParts: string[] = []
+  if (overBudgetImages > 0) {
+    budgetParts.push(`${overBudgetImages} 张超大图片`)
+  }
+  if (overTotalImages > 0) {
+    budgetParts.push(`${overTotalImages} 张图片因本封总量超预算`)
+  }
+  const budgetSummary = budgetParts.join('，')
   const remoteLoaded = data.remoteImages.filter((item) =>
     remoteData.has(item.src),
   ).length
@@ -635,7 +849,7 @@ function DetailPage(): JSX.Element {
             })
           : null
       if (!saved) throw new Error('图片来源不可用，无法保存')
-      showNotice('ok', `已保存「${saved.name}」`)
+      showNotice('ok', '已保存')
     } catch (reason) {
       showNotice('danger', `保存图片失败：${describeError(reason)}`)
     } finally {
@@ -703,12 +917,12 @@ function DetailPage(): JSX.Element {
         pluginCall<MailState>('mail.state'),
       ])
       const sendable = state.accounts.filter(
-        (item) => item.enabled && item.smtp,
+        (item) => item.enabled && isSmtpEnabled(item),
       )
       const account =
         sendable.find((item) => item.id === meta.accountId) ?? sendable[0]
       if (!account) {
-        throw new Error('请先在设置中添加并启用一个配置了 SMTP 的账号')
+        throw new Error('请先在设置中添加并启用一个已开启 SMTP 发信的账号')
       }
       setAccounts(state.accounts)
       const compose = composeFromMessage(
@@ -1029,7 +1243,11 @@ function DetailPage(): JSX.Element {
               <Trash2 size={13} />
               删除
             </button>
-            {busy !== null && <span className="toolbar-status">处理中…</span>}
+            {inlineLoading > 0 ? (
+              <span className="toolbar-status">正在加载图片…</span>
+            ) : (
+              busy !== null && <span className="toolbar-status">处理中…</span>
+            )}
           </div>
         )}
 
@@ -1098,10 +1316,15 @@ function DetailPage(): JSX.Element {
               {remoteError}
             </div>
           )}
-          {data.inlineImagesOmitted && (
+          {(clickableImages > 0 || unsupportedImages > 0) && (
             <div className="notice">
               <ShieldAlert size={14} />
-              部分内嵌图片超出预算或类型不支持，未加载。
+              {clickableImages > 0
+                ? `${budgetSummary}，点击正文中的占位图加载。`
+                : '部分内嵌图片类型不支持或内容异常，未加载。'}
+              {clickableImages > 0 && unsupportedImages > 0
+                ? `另有 ${unsupportedImages} 张无法加载。`
+                : ''}
             </div>
           )}
           {data.truncated && (
@@ -1120,11 +1343,18 @@ function DetailPage(): JSX.Element {
               srcDoc={srcDoc}
               style={{ height: `${frameHeight}px` }}
               onLoad={() => {
+                const frame = frameRef.current?.contentWindow
+                if (!frame) return
                 // srcDoc 首次加载或重建后，把当前主题同步给文档内样式表。
-                frameRef.current?.contentWindow?.postMessage(
-                  { type: 'email-theme', theme },
-                  '*',
-                )
+                frame.postMessage({ type: 'email-theme', theme }, '*')
+                // 自动补图可能快于 iframe 文档就绪，之前的消息会丢失；
+                // 文档加载完成后逐条补发已加载的图片补丁，避免占位一直转圈。
+                for (const [contentId, dataUrl] of inlinePatchesRef.current) {
+                  frame.postMessage(
+                    { type: 'email-inline-image', contentId, dataUrl },
+                    '*',
+                  )
+                }
               }}
             />
           ) : data.text ? (
@@ -1167,46 +1397,6 @@ function DetailPage(): JSX.Element {
                         className="btn btn-ghost"
                         disabled={busy !== null}
                         onClick={() => void saveItem(actionOf(item))}
-                      >
-                        <Download size={12} />
-                        保存
-                      </button>
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {skippedImages.length > 0 && (
-            <section className="attachments">
-              <h2 className="attachments-title">
-                <ImageOff size={13} />
-                未显示的内嵌图片（{skippedImages.length}）
-              </h2>
-              <ul className="attachment-list">
-                {skippedImages.map((item) => (
-                  <li className="attachment-item" key={`skip:${item.part}`}>
-                    <ImageOff size={13} />
-                    <span className="attachment-name">{item.filename}</span>
-                    <span className="attachment-size">
-                      {formatSize(item.size)}
-                    </span>
-                    <span className="attachment-actions">
-                      {canPreview(item) && (
-                        <button
-                          className="btn btn-ghost"
-                          disabled={busy !== null}
-                          onClick={() => void previewItem(item)}
-                        >
-                          <Eye size={12} />
-                          预览
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-ghost"
-                        disabled={busy !== null}
-                        onClick={() => void saveItem(item)}
                       >
                         <Download size={12} />
                         保存
@@ -1503,6 +1693,27 @@ const IFRAME_SCRIPT = `
     var target = event.target;
     // 图片优先于外层链接：点小图应查看原图，而不是弹外链确认。
     if (target && target.tagName === 'IMG') {
+      // 超出自动预算或加载失败的内嵌图：点击原位占位，让父页面再试一次。
+      var inlineState = target.getAttribute('data-inline-state') || '';
+      var inlineCid = target.getAttribute('data-inline-cid') || '';
+      if (
+        (inlineState === 'over_budget' ||
+          inlineState === 'over_total' ||
+          inlineState === 'fetch_failed') &&
+        inlineCid
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        // 先原地切成加载态，父页面下载完成或失败后再更新这里。
+        target.setAttribute('data-inline-state', 'loading');
+        target.setAttribute('alt', '正在加载图片…');
+        target.setAttribute('aria-busy', 'true');
+        parent.postMessage({
+          type: 'email-load-inline-image',
+          contentId: inlineCid
+        }, '*');
+        return;
+      }
       var src = target.getAttribute('src') || '';
       // 不用正则：模板字符串会把转义的斜杠吞掉，前缀判断更稳妥。
       if (src.slice(0, 11).toLowerCase() === 'data:image/') {
@@ -1541,11 +1752,68 @@ const IFRAME_SCRIPT = `
     dark.media = isDark ? 'all' : 'not all';
     report();
   }
+  // 加载成功：把占位原位换成 data URL，不重建整篇正文。
+  function applyInlineImage(contentId, dataUrl) {
+    var key = String(contentId || '').toLowerCase();
+    if (!key) return;
+    if (
+      typeof dataUrl !== 'string' ||
+      dataUrl.slice(0, 11).toLowerCase() !== 'data:image/'
+    ) {
+      return;
+    }
+    var images = document.querySelectorAll(
+      'img[data-inline-state="pending"], img[data-inline-state="loading"]'
+    );
+    for (var i = 0; i < images.length; i++) {
+      var cid = (images[i].getAttribute('data-inline-cid') || '')
+        .toLowerCase();
+      if (cid !== key) continue;
+      images[i].setAttribute('src', dataUrl);
+      images[i].removeAttribute('data-inline-state');
+      images[i].removeAttribute('aria-busy');
+      var alt = images[i].getAttribute('alt') || '';
+      if (alt === '图片加载中…' || alt === '正在加载图片…') {
+        images[i].removeAttribute('alt');
+      }
+    }
+    report();
+  }
+  // 加载失败时把占位从 loading/pending 恢复成可重试状态。
+  function restoreInlineImage(contentId, state) {
+    var key = String(contentId || '').toLowerCase();
+    if (!key) return;
+    var nextState = state === 'fetch_failed' ? 'fetch_failed' : 'over_budget';
+    var images = document.querySelectorAll(
+      'img[data-inline-state="loading"], img[data-inline-state="pending"]'
+    );
+    for (var i = 0; i < images.length; i++) {
+      var cid = (images[i].getAttribute('data-inline-cid') || '')
+        .toLowerCase();
+      if (cid !== key) continue;
+      images[i].setAttribute('data-inline-state', nextState);
+      images[i].setAttribute(
+        'alt',
+        nextState === 'fetch_failed'
+          ? '图片加载失败，点击重试'
+          : '超大图片，点击加载'
+      );
+      images[i].removeAttribute('aria-busy');
+    }
+  }
   window.addEventListener('message', function (event) {
     if (event.source !== parent) return;
     var payload = event.data || {};
     if (payload.type === 'email-theme') {
       setTheme(payload.theme === 'dark' ? 'dark' : 'light');
+      return;
+    }
+    if (payload.type === 'email-inline-image') {
+      applyInlineImage(payload.contentId, payload.dataUrl);
+      return;
+    }
+    if (payload.type === 'email-inline-load-failed') {
+      restoreInlineImage(payload.contentId, payload.state);
     }
   });
   document.addEventListener('click', onClick, true);
@@ -1618,6 +1886,31 @@ img[data-inline-state], img[data-remote-src] {
   color: #71717a;
   font-size: 12px;
 }
+/* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
+img[data-inline-state="over_budget"],
+img[data-inline-state="over_total"],
+img[data-inline-state="fetch_failed"] { cursor: pointer; }
+img[data-inline-state="over_budget"]:hover,
+img[data-inline-state="over_total"]:hover,
+img[data-inline-state="fetch_failed"]:hover {
+  outline: 2px solid #4f6bed;
+  outline-offset: 2px;
+}
+/* 加载中/等待加载的占位：左侧旋转指示 + 呼吸动画，完成后原位替换。 */
+img[data-inline-state="loading"],
+img[data-inline-state="pending"] {
+  padding-left: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%2371717a'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 10px center;
+  background-size: 16px 16px;
+  cursor: progress;
+  animation: email-inline-loading-pulse 1.2s ease-in-out infinite;
+}
+@keyframes email-inline-loading-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
 table { max-width: 100% !important; }
 pre { white-space: pre-wrap; }
 /* 引用块：默认折叠，点击摘要文字展开。暗色主题会随 .mail-root 一起反色。 */
@@ -1681,6 +1974,31 @@ img[data-inline-state], img[data-remote-src] {
   background: #252829;
   color: #71717a;
   font-size: 12px;
+}
+/* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
+img[data-inline-state="over_budget"],
+img[data-inline-state="over_total"],
+img[data-inline-state="fetch_failed"] { cursor: pointer; }
+img[data-inline-state="over_budget"]:hover,
+img[data-inline-state="over_total"]:hover,
+img[data-inline-state="fetch_failed"]:hover {
+  outline: 2px solid #8ea2ff;
+  outline-offset: 2px;
+}
+/* 加载中/等待加载的占位：左侧旋转指示 + 呼吸动画，完成后原位替换。 */
+img[data-inline-state="loading"],
+img[data-inline-state="pending"] {
+  padding-left: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 10px center;
+  background-size: 16px 16px;
+  cursor: progress;
+  animation: email-inline-loading-pulse 1.2s ease-in-out infinite;
+}
+@keyframes email-inline-loading-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
 }
 table { max-width: 100% !important; }
 pre { white-space: pre-wrap; }
