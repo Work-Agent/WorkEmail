@@ -8,6 +8,7 @@
 // 分配），旧库、设置、密钥与临时文件可以直接沿用。
 
 import type { PluginScope } from '@work-studio/sdk'
+import { ATTACHMENT_DIR_KEY } from './shared/types'
 import { backfillLegacyBodyText } from './logic/body-backfill'
 import { MailEngine } from './logic/engine'
 import { EmailFiles } from './logic/files'
@@ -96,9 +97,12 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
   const transport = new EmailTransport({
     store,
     bodyCache,
+    tempDir: scope.tempDir,
     accounts: () => engine.enabledAccounts(),
     account: (accountId) => engine.account(accountId),
     connection: (accountId) => engine.connection(accountId),
+    // 每次下载都读最新设置：设置页保存后无需重启插件。
+    attachmentDir: () => scope.settings.get(ATTACHMENT_DIR_KEY, ''),
     log: (message) => engine.log(message),
   })
   // 用户手动同步正文时，engine 通过这个入口逐封下载并更新搜索索引。

@@ -28,6 +28,7 @@ import type {
   EmailInlineImageSkipped,
   MailAccount,
 } from '../shared/types'
+import { ATTACHMENT_DIR_KEY } from '../shared/types'
 import { accountDirName, type BodyCacheLike } from './store/body-cache'
 import type {
   FolderState,
@@ -94,6 +95,8 @@ export const EMAIL_COMMANDS = {
   'mail.bodies.cancel': { summary: '取消正文同步' },
   'mail.cache.stats': { summary: '统计正文缓存占用' },
   'mail.cache.clear': { summary: '清理正文缓存' },
+  'mail.attachmentDir.get': { summary: '读取附件下载目录设置' },
+  'mail.attachmentDir.save': { summary: '保存附件下载目录设置' },
   'mail.markRead': { summary: '标记已读/未读' },
   'mail.markFlagged': { summary: '标记星标' },
   'mail.move': { summary: '移动邮件' },
@@ -515,6 +518,29 @@ export function createEmailPageApi(
         accountId ?? undefined,
       )
       return { removedBytes, removedFiles, clearedMessages }
+    },
+
+    /** 附件下载目录：空串表示默认（当前工作区 emailAttachment）。 */
+    'mail.attachmentDir.get': async () => ({
+      dir: await deps.settings.get<string>(ATTACHMENT_DIR_KEY, ''),
+    }),
+
+    'mail.attachmentDir.save': async (input) => {
+      const raw = objectOf(input)
+      const value = optionalString(raw['dir']) ?? ''
+      let dir = ''
+      if (value) {
+        if (!isAbsolute(value)) {
+          throw new Error('附件下载目录必须是绝对路径')
+        }
+        dir = resolve(value)
+        const root = resolve(deps.dataDir)
+        if (dir === root || dir.startsWith(root + sep)) {
+          throw new Error('不能使用插件数据目录作为附件下载目录')
+        }
+      }
+      await deps.settings.set(ATTACHMENT_DIR_KEY, dir)
+      return { dir }
     },
 
     'mail.markRead': async (input) => {

@@ -182,6 +182,17 @@ export const mailApi = {
     },
   },
 
+  /** 附件下载目录：空串表示默认（当前工作区 emailAttachment）。 */
+  attachmentDir: {
+    get(): Promise<{ dir: string }> {
+      return pluginCall('mail.attachmentDir.get')
+    },
+
+    save(dir: string): Promise<{ dir: string }> {
+      return pluginCall('mail.attachmentDir.save', { dir })
+    },
+  },
+
   inlineImage: {
     /** 另存正文内嵌图片：逻辑层从正文缓存取 base64，不重新联网。 */
     saveTo(input: {

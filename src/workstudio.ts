@@ -169,6 +169,28 @@ for (const [action, spec] of Object.entries(EMAIL_COMMANDS)) {
   }
 }
 
+// 助手读附件：不写 expose.agent，走 default——首次执行弹授权卡，
+// 用户可选仅本次、本会话或始终允许。不能并入页面动作循环，否则会
+// 落进 `{ agent: false }`。
+commands['email.attachment.fetch'] = {
+  summary: '下载邮件附件到附件下载目录并返回可读取的文件引用',
+  args: { part: { type: 'string' } },
+  expose: {},
+  run: async (input, ctx) => {
+    const ref = String(input.ref ?? '').trim()
+    if (!ref) throw new Error('缺少邮件引用')
+    const part =
+      input['part'] === undefined || input['part'] === null
+        ? undefined
+        : String(input['part']).trim()
+    return requireRuntime().transport.fetchAttachments(
+      ref,
+      part || undefined,
+      ctx,
+    )
+  },
+}
+
 export const workstudio = definePlugin({
   resources: {
     mail: createEmailAdapter(() => requireRuntime().transport),

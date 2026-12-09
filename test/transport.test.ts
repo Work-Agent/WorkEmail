@@ -73,6 +73,8 @@ function setup(
   const backend: MailBackend = {
     store,
     bodyCache: store,
+    tempDir: '/tmp',
+    attachmentDir: () => '',
     accounts: () => [account],
     account(accountId) {
       return accountId === account.id ? account : null
@@ -605,6 +607,8 @@ test('ls/read 按日期倒序返回文件夹邮件；适配器没有写入入口
   const transport = new EmailTransport({
     store,
     bodyCache: store,
+    tempDir: '/tmp',
+    attachmentDir: () => '',
     accounts: () => [account],
     account: (id) => (id === account.id ? account : null),
     connection: async () => null,

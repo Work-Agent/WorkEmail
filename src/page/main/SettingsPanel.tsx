@@ -6,6 +6,7 @@
 import { useEffect, useState, type JSX } from 'react'
 import {
   Activity,
+  FolderOpen,
   HardDrive,
   KeyRound,
   Mail,
@@ -131,6 +132,9 @@ export function SettingsPanel({
   const [cache, setCache] = useState<BodyCacheStats | null>(null)
   const [cacheLoading, setCacheLoading] = useState(true)
   const [cacheBusy, setCacheBusy] = useState<string | null>(null)
+  const [attachmentDir, setAttachmentDir] = useState('')
+  const [attachmentDirDraft, setAttachmentDirDraft] = useState('')
+  const [attachmentDirBusy, setAttachmentDirBusy] = useState(false)
 
   useEffect(() => {
     void mailApi
@@ -138,6 +142,15 @@ export function SettingsPanel({
       .then(setSecrets)
       .catch(() => setSecrets({ available: false, reason: '无法读取密钥状态' }))
     void loadCache()
+    void mailApi.attachmentDir
+      .get()
+      .then(({ dir }) => {
+        setAttachmentDir(dir)
+        setAttachmentDirDraft(dir)
+      })
+      .catch((cause) =>
+        toast.error(`读取附件下载目录失败：${describeError(cause)}`),
+      )
   }, [])
 
   const secretsReady = secrets?.available === true
@@ -181,6 +194,22 @@ export function SettingsPanel({
       toast.error(`清理正文缓存失败：${describeError(cause)}`)
     } finally {
       setCacheBusy(null)
+    }
+  }
+
+  async function saveAttachmentDir(dir: string): Promise<void> {
+    setAttachmentDirBusy(true)
+    try {
+      const result = await mailApi.attachmentDir.save(dir)
+      setAttachmentDir(result.dir)
+      setAttachmentDirDraft(result.dir)
+      toast.success(
+        result.dir ? '附件下载目录已保存' : '已恢复默认附件下载目录',
+      )
+    } catch (cause) {
+      toast.error(`保存附件下载目录失败：${describeError(cause)}`)
+    } finally {
+      setAttachmentDirBusy(false)
     }
   }
 
@@ -445,6 +474,60 @@ export function SettingsPanel({
           </div>
         )}
       </div>
+
+      <section className="cache-card">
+        <header className="account-card-head">
+          <div className="account-card-title">
+            <FolderOpen size={15} />
+            <span>附件下载目录</span>
+          </div>
+          <div className="account-card-actions">
+            <button
+              type="button"
+              className="btn btn-ghost"
+              disabled={attachmentDirBusy || !attachmentDir}
+              onClick={() => void saveAttachmentDir('')}
+            >
+              恢复默认
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={
+                attachmentDirBusy ||
+                attachmentDirDraft.trim() === attachmentDir
+              }
+              onClick={() =>
+                void saveAttachmentDir(attachmentDirDraft.trim())
+              }
+            >
+              <Save size={13} />
+              保存
+            </button>
+          </div>
+        </header>
+        <p className="cache-intro">
+          助手读取邮件附件时，把尚未保存的附件下载到这里；留空则使用当前
+          工作区根目录下的 emailAttachment。目录不存在时会在下载时自动创建。
+          自定义目录的绝对路径会出现在助手会话中，建议使用专用目录，不要
+          指向下载、桌面等混杂敏感文件的位置。
+        </p>
+        <div className="cache-row">
+          <input
+            className="input"
+            style={{ flex: 1, minWidth: 0 }}
+            value={attachmentDirDraft}
+            placeholder="默认：当前工作区 / emailAttachment"
+            spellCheck={false}
+            disabled={attachmentDirBusy}
+            onChange={(event) => setAttachmentDirDraft(event.target.value)}
+          />
+        </div>
+        <div className="cache-total">
+          当前：
+          {attachmentDir || '默认（当前工作区 / emailAttachment）'}
+        </div>
+      </section>
 
       <section className="cache-card">
         <header className="account-card-head">

@@ -188,6 +188,12 @@ export const NEVER_POLL = 0
 /** 旧配置没有 intervalMinutes 时的默认轮询间隔（分钟）。 */
 export const DEFAULT_POLL_INTERVAL_MINUTES = 5
 
+/** 附件下载目录在插件设置里的键；空串表示使用默认目录。 */
+export const ATTACHMENT_DIR_KEY = 'attachmentDir'
+
+/** 未设置附件下载目录时，当前工作区根目录下的默认目录名。 */
+export const DEFAULT_ATTACHMENT_DIR = 'emailAttachment'
+
 export type PollIntervalMinutes =
   | (typeof POLL_INTERVAL_MINUTES)[number]
   | typeof NEVER_POLL
