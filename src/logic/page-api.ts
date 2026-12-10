@@ -478,6 +478,13 @@ export function createEmailPageApi(
       const raw = objectOf(input)
       const accountId = requireAccount(deps.engine, raw['accountId'])
       const folder = folderOf(raw['folder'], 'INBOX')
+      // 统计前核对缓存文件：手动删除的缓存不核对会被误算作已同步，
+      // 界面上的同步按钮也会一直不可点。核对失败沿用现有标记。
+      try {
+        await deps.store.reconcileBodyCache(accountId, folder)
+      } catch (error) {
+        deps.log(`正文缓存核对失败：${describeError(error)}`)
+      }
       return deps.store.bodySyncPlan(accountId, folder)
     },
 

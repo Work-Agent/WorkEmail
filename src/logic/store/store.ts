@@ -214,6 +214,12 @@ export interface MailStore {
 
   setBodyCache(ref: MailRef, cached: boolean, bytes: number): Promise<void>
   /**
+   * 核对正文缓存标记与磁盘文件：标记为已缓存但文件缺失的邮件重置为
+   * 未缓存，让「正文同步」重新收录被手动删除的缓存。返回重置的封数。
+   * accountId/folder 省略表示覆盖全部范围。
+   */
+  reconcileBodyCache(accountId?: string, folder?: string): Promise<number>
+  /**
    * 正文缓存被手动清理后，把对应消息的缓存标记重置为未缓存，
    * 让「正文同步」重新统计到它们；返回受影响的消息数。
    */

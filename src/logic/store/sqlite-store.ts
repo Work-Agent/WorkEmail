@@ -293,6 +293,62 @@ export class SqliteMailStore implements SqliteExecutor {
     return this.request<void>('setBodyCache', { ref, cached, bytes })
   }
 
+  /**
+   * 核对 DB 标记与磁盘缓存文件：标记为已缓存但文件不存在（被手动删除）
+   * 的邮件重置为未缓存，让「正文同步」重新收录。返回重置的封数。
+   */
+  async reconcileBodyCache(
+    accountId?: string,
+    folder?: string,
+  ): Promise<number> {
+    if (!this.bodyCache) return 0
+    const refs = await this.request<MailRef[]>('listBodyCachedRefs', {
+      ...(accountId ? { accountId } : {}),
+      ...(folder ? { folder } : {}),
+    })
+    if (refs.length === 0) return 0
+    // 同一文件夹只读一次目录；不同文件夹的缓存目录互不影响。
+    const byFolder = new Map<
+      string,
+      { accountId: string; folder: string; uids: number[] }
+    >()
+    for (const ref of refs) {
+      const key = `${ref.accountId}\u0000${ref.folder}`
+      const group = byFolder.get(key)
+      if (group) group.uids.push(ref.uid)
+      else {
+        byFolder.set(key, {
+          accountId: ref.accountId,
+          folder: ref.folder,
+          uids: [ref.uid],
+        })
+      }
+    }
+    const missing: MailRef[] = []
+    for (const group of byFolder.values()) {
+      let onDisk: Set<number>
+      try {
+        onDisk = new Set(
+          await this.bodyCache.listBodyUids(group.accountId, group.folder),
+        )
+      } catch {
+        // 目录暂时不可读时保留现有标记，等下次核对再处理。
+        continue
+      }
+      for (const uid of group.uids) {
+        if (!onDisk.has(uid)) {
+          missing.push({
+            accountId: group.accountId,
+            folder: group.folder,
+            uid,
+          })
+        }
+      }
+    }
+    if (missing.length === 0) return 0
+    return this.request<number>('resetBodyCacheFlagsFor', { refs: missing })
+  }
+
   resetBodyCacheFlags(accountId?: string): Promise<number> {
     return this.request<number>('resetBodyCacheFlags', {
       ...(accountId ? { accountId } : {}),
@@ -542,6 +598,7 @@ export class SqliteMailStore implements SqliteExecutor {
       case 'resetFolder':
       case 'removeAccount':
       case 'setBodyCache':
+      case 'resetBodyCacheFlagsFor':
       case 'setBodyText':
       case 'upsertAttachments':
       case 'setAttachmentSaved':

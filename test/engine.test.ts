@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MailEngine, type MailEngineOptions } from '../src/logic/engine'
-import type { BodySyncProgress } from '../src/shared/types'
+import type { BodySyncProgress, CachedBody } from '../src/shared/types'
 import type { ImapConnection } from '../src/logic/sync/connection'
 import { BodyCache } from '../src/logic/store/body-cache'
 import { SqliteMailStore } from '../src/logic/store/sqlite-store'
@@ -32,6 +32,18 @@ class FakeSecrets {
 
   async get(key: string): Promise<string | null> {
     return this.passwords.get(key) ?? null
+  }
+}
+
+/** 正文缓存文件的最小合法内容；写入后供核对逻辑确认文件存在。 */
+function cachedBodyOf(text: string): CachedBody {
+  return {
+    schema: 2,
+    uidValidity: 100,
+    text,
+    textTruncated: false,
+    htmlTruncated: false,
+    fetchedAt: 1,
   }
 }
 
@@ -272,7 +284,7 @@ test('syncBodies 按时间倒序逐封下载并发送进度与终态', async () 
   const calls: number[] = []
   const events: BodySyncProgress[] = []
   await withEngine(
-    async (engine, settings) => {
+    async (engine, settings, _secrets, dataDir) => {
       settings.accounts = [accountOf()]
       await engine.reload()
       await engine.store.upsertMessages([
@@ -280,7 +292,11 @@ test('syncBodies 按时间倒序逐封下载并发送进度与终态', async () 
         summaryOf({ uid: 2, date: 2_000 }),
         summaryOf({ uid: 3, date: 3_000 }),
       ])
-      // upsertMessages 只写摘要，正文缓存状态要单独落库。
+      // 已缓存要同时有文件和 DB 标记；只有标记会被同步前核对重置。
+      await new BodyCache({ root: dataDir }).write(
+        { accountId: 'acc-1', folder: 'INBOX', uid: 3 },
+        cachedBodyOf('已缓存'),
+      )
       await engine.store.setBodyCache(
         { accountId: 'acc-1', folder: 'INBOX', uid: 3 },
         true,
@@ -324,14 +340,19 @@ test('syncBodies 范围内没有待同步正文时返回 0 且不启动任务', 
   const events: BodySyncProgress[] = []
   let called = 0
   await withEngine(
-    async (engine, settings) => {
+    async (engine, settings, _secrets, dataDir) => {
       settings.accounts = [accountOf()]
       await engine.reload()
       await engine.store.upsertMessages([
         summaryOf({ uid: 1, date: 1_000 }),
         summaryOf({ uid: 2, date: 2_000 }),
       ])
+      const cache = new BodyCache({ root: dataDir })
       for (const uid of [1, 2]) {
+        await cache.write(
+          { accountId: 'acc-1', folder: 'INBOX', uid },
+          cachedBodyOf(`已缓存 ${uid}`),
+        )
         await engine.store.setBodyCache(
           { accountId: 'acc-1', folder: 'INBOX', uid },
           true,
@@ -348,6 +369,63 @@ test('syncBodies 范围内没有待同步正文时返回 0 且不启动任务', 
       assert.equal(called, 0)
       assert.deepEqual(events, [])
       assert.deepEqual(engine.cancelBodySync('acc-1'), { cancelled: false })
+    },
+    {
+      onBodySyncProgress: (progress) => events.push(progress),
+    },
+  )
+})
+
+test('正文同步前核对：缓存文件被手动删除的邮件重新纳入同步', async () => {
+  const calls: number[] = []
+  const events: BodySyncProgress[] = []
+  await withEngine(
+    async (engine, settings, _secrets, dataDir) => {
+      settings.accounts = [accountOf()]
+      await engine.reload()
+      await engine.store.upsertMessages([
+        summaryOf({ uid: 1, date: 1_000 }),
+        summaryOf({ uid: 2, date: 2_000 }),
+      ])
+      const cache = new BodyCache({ root: dataDir })
+      for (const uid of [1, 2]) {
+        await cache.write(
+          { accountId: 'acc-1', folder: 'INBOX', uid },
+          cachedBodyOf(`正文 ${uid}`),
+        )
+        await engine.store.setBodyCache(
+          { accountId: 'acc-1', folder: 'INBOX', uid },
+          true,
+          128,
+        )
+      }
+      // 只删文件、不动 DB 标记：模拟用户在缓存目录手动清理。
+      await cache.remove({ accountId: 'acc-1', folder: 'INBOX', uid: 2 })
+      engine.setBodyPrefetcher(async (ref) => {
+        calls.push(ref.uid)
+      })
+
+      const result = await engine.syncBodies('acc-1', 'INBOX', 'recent50')
+      assert.equal(result.total, 1)
+      await waitFor(() => events.some((event) => event.type === 'done'))
+      // 文件仍在的 UID 1 继续跳过，被删的 UID 2 重新下载。
+      assert.deepEqual(calls, [2])
+      assert.equal(
+        (await engine.store.getMessage({
+          accountId: 'acc-1',
+          folder: 'INBOX',
+          uid: 2,
+        }))?.bodyCached,
+        false,
+      )
+      assert.equal(
+        (await engine.store.getMessage({
+          accountId: 'acc-1',
+          folder: 'INBOX',
+          uid: 1,
+        }))?.bodyCached,
+        true,
+      )
     },
     {
       onBodySyncProgress: (progress) => events.push(progress),

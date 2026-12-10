@@ -808,6 +808,16 @@ export class MailEngine {
     }
     this.bodyTasks.set(accountId, task)
     try {
+      // 点击同步时再核对一次：手动删除的缓存文件在这里重新纳入范围。
+      // 核对失败只记日志，不影响本次同步。
+      try {
+        const fixed = await this.store.reconcileBodyCache(accountId, folder)
+        if (fixed > 0) {
+          this.log(`正文同步前核对：${fixed} 封缓存文件缺失，已重新标记`)
+        }
+      } catch (error) {
+        this.log(`正文同步前缓存核对失败：${describeError(error)}`)
+      }
       const uids = await this.store.listUidsNeedingBody(
         accountId,
         folder,
