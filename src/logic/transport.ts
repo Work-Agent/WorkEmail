@@ -280,13 +280,16 @@ export class EmailTransport implements ResourceAdapter {
         )
         .catch(() => null)
       if (cached) {
+        // 缓存里的图片可能被手动删除；正文引用的 cid 仍在服务器结构中时
+        // 重新放回待加载队列，避免直接显示“引用已失效”。
+        const repaired = repairCachedInline(cached, summary.attachments)
         this.backend.log(
-          `正文首屏：UID ${summary.uid} 缓存命中（图片 ${cached.inlineImages?.length ?? 0}，待加载 ${cached.inlineImagesPending?.length ?? 0}）`,
+          `正文首屏：UID ${summary.uid} 缓存命中（图片 ${repaired.inlineImages?.length ?? 0}，待加载 ${repaired.inlineImagesPending?.length ?? 0}）`,
         )
         return this.payloadFrom(
           parsed.accountId,
           parsed.folder,
-          { body: bodyOfCache(cached), summary, structureUpdated: false },
+          { body: bodyOfCache(repaired), summary, structureUpdated: false },
         )
       }
     }
@@ -450,7 +453,9 @@ export class EmailTransport implements ResourceAdapter {
     if (checked.type === 'bomb') throw new Error('图片尺寸异常')
 
     const skipped = cached?.inlineImagesSkipped?.find(
-      (item) => item.contentId.toLowerCase() === contentId.toLowerCase(),
+      (item) =>
+        typeof item.contentId === 'string' &&
+        item.contentId.toLowerCase() === contentId.toLowerCase(),
     )
     const image: EmailInlineImage = {
       contentId,
@@ -539,11 +544,17 @@ export class EmailTransport implements ResourceAdapter {
         summary.uidValidity,
       )
       if (cached) {
-        if (cached.inlineImagesPending?.length) {
-          // 渐进式缓存只拉了部分图片：完整读取先把剩余图片补齐。
-          return this.completeCachedBody(account, folder, summary, cached)
+        // 渐进式缓存只拉了部分图片，或缓存图片被手动删除：完整读取
+        // 先把缺失图片补齐再返回。
+        const repaired = repairCachedInline(cached, summary.attachments)
+        if (repaired.inlineImagesPending?.length) {
+          return this.completeCachedBody(account, folder, summary, repaired)
         }
-        return { body: bodyOfCache(cached), summary, structureUpdated: false }
+        return {
+          body: bodyOfCache(repaired),
+          summary,
+          structureUpdated: false,
+        }
       }
     }
     return this.fetchOnce(account, folder, summary)
@@ -1013,7 +1024,11 @@ export class EmailTransport implements ResourceAdapter {
         .catch(() => null)
       if (!current?.html) return false
 
-      const images = [...(current.inlineImages ?? [])]
+      // 手动编辑缓存可能留下缺 contentId 的条目，写回时直接丢弃。
+      const images = (current.inlineImages ?? []).filter(
+        (item) =>
+          typeof item.contentId === 'string' && item.contentId.length > 0,
+      )
       const index = images.findIndex(
         (item) =>
           item.contentId.toLowerCase() === image.contentId.toLowerCase(),
@@ -1022,10 +1037,14 @@ export class EmailTransport implements ResourceAdapter {
       else images.push(image)
       const skipped = (current.inlineImagesSkipped ?? []).filter(
         (item) =>
+          typeof item.contentId === 'string' &&
+          item.contentId.length > 0 &&
           item.contentId.toLowerCase() !== image.contentId.toLowerCase(),
       )
       const pending = (current.inlineImagesPending ?? []).filter(
         (item) =>
+          typeof item.contentId === 'string' &&
+          item.contentId.length > 0 &&
           item.contentId.toLowerCase() !== image.contentId.toLowerCase(),
       )
       const {
@@ -1322,6 +1341,74 @@ function bufferOf(
   )
 }
 
+/**
+ * 缓存缺图自愈：缓存里的内嵌图被删除后，正文中的 cid 仍可能对应服务器
+ * 结构里的内嵌附件。重新选一遍缺失的 cid 放回待加载队列，首屏可继续
+ * 逐张加载；完整读取则走 completeCachedBody 直接补齐。
+ */
+function repairCachedInline(
+  cached: CachedBody,
+  attachments: AttachmentMeta[],
+): CachedBody {
+  // contentId 与 dataUrl 都有效的条目才算已加载；手动编辑缓存留下的
+  // 半截条目按缺失处理，重新拉取。
+  const validImages = (cached.inlineImages ?? []).filter(
+    (image) =>
+      typeof image.contentId === 'string' &&
+      image.contentId.length > 0 &&
+      typeof image.dataUrl === 'string' &&
+      image.dataUrl.length > 0,
+  )
+  const cachedSkipped = (cached.inlineImagesSkipped ?? []).filter(
+    (item) => typeof item.contentId === 'string' && item.contentId.length > 0,
+  )
+  const cachedPending = (cached.inlineImagesPending ?? []).filter(
+    (item) => typeof item.contentId === 'string' && item.contentId.length > 0,
+  )
+  const base: CachedBody = { ...cached }
+  if (validImages.length > 0) base.inlineImages = validImages
+  else delete base.inlineImages
+  if (cachedSkipped.length > 0) base.inlineImagesSkipped = cachedSkipped
+  else delete base.inlineImagesSkipped
+  if (cachedPending.length > 0) base.inlineImagesPending = cachedPending
+  else delete base.inlineImagesPending
+  if (!cached.html || attachments.length === 0) return base
+
+  // cid 的源头是正文 HTML（<img src="cid:...">）；缓存图片条目只记录
+  // 已下载结果，删掉条目里的 contentId 也不影响重新识别。
+  const known = new Set<string>()
+  for (const image of validImages) {
+    known.add(image.contentId.toLowerCase())
+  }
+  for (const item of cachedSkipped) {
+    known.add(item.contentId.toLowerCase())
+  }
+  for (const item of cachedPending) {
+    known.add(item.contentId.toLowerCase())
+  }
+
+  const selection = selectInlineImages(cached.html, attachments)
+  const pending = selection.candidates.filter(
+    (item) => !known.has(item.contentId.toLowerCase()),
+  )
+  const skipped = selection.skipped.filter(
+    (item) => !known.has(item.contentId.toLowerCase()),
+  )
+  if (pending.length === 0 && skipped.length === 0) return base
+
+  const nextPending = [
+    ...cachedPending,
+    ...pending.map(pendingInlineImageOf),
+  ]
+  const nextSkipped = dedupeSkipped([...cachedSkipped, ...skipped])
+  return {
+    ...base,
+    ...(nextPending.length > 0 ? { inlineImagesPending: nextPending } : {}),
+    ...(nextSkipped.length > 0 ? { inlineImagesSkipped: nextSkipped } : {}),
+    inlineImagesOmitted: true,
+  }
+}
+
 function bodyOfCache(cached: CachedBody): EmailBody {
   const inlineImagesSkipped = cached.inlineImagesSkipped ?? []
   const inlineImagesPending = cached.inlineImagesPending ?? []
@@ -1420,6 +1507,8 @@ function findCachedInlineImage(
 ): EmailInlineImage | undefined {
   const key = contentId.toLowerCase()
   return cached?.inlineImages?.find(
-    (item) => item.contentId.toLowerCase() === key,
+    (item) =>
+      typeof item.contentId === 'string' &&
+      item.contentId.toLowerCase() === key,
   )
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import type { ImapFlow } from 'imapflow'
 import type { BodyNode } from '../src/logic/mime/body-parts'
 import type { MessageRow } from '../src/logic/store/store'
+import type { CachedBody } from '../src/shared/types'
 import { MemoryStore } from './memory-store'
 import type { ImapConnection } from '../src/logic/sync/connection'
 import { MAX_INLINE_IMAGE_BYTES } from '../src/logic/mime/inline-image'
@@ -425,6 +426,122 @@ test('完整读取遇到只拉了部分图片的缓存时会补齐并清空 pend
   const cached = await store.readBody('acc-1', 'INBOX', 20, 100)
   assert.equal(cached?.inlineImages?.[0].contentId, 'pic')
   assert.equal(cached?.inlineImagesPending, undefined)
+})
+
+test('缓存里的内嵌图被删除后，重新打开会重新下载', async () => {
+  const summary = summaryOf({
+    uid: 22,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:pic">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  // 先建立完整缓存（正文 + 内嵌图）。
+  await transport.payloadFastOf(messageRef('acc-1', 'INBOX', 22))
+  await transport.loadInlineImage(messageRef('acc-1', 'INBOX', 22), 'pic')
+  const cached = await store.readBody('acc-1', 'INBOX', 22, 100)
+  assert.equal(cached?.inlineImages?.[0]?.contentId, 'pic')
+
+  // 模拟用户手动删除缓存里的图片条目。
+  const stripped = { ...cached! }
+  delete stripped.inlineImages
+  await store.write({ accountId: 'acc-1', folder: 'INBOX', uid: 22 }, stripped)
+
+  // 首屏重新标记为待加载，而不是显示“引用已失效”。
+  const reopened = await transport.payloadFastOf(
+    messageRef('acc-1', 'INBOX', 22),
+  )
+  assert.equal(reopened.body.inlineImages, undefined)
+  assert.equal(reopened.body.inlineImagesPending?.[0]?.contentId, 'pic')
+  assert.equal(reopened.body.inlineImagesSkipped, undefined)
+
+  // 完整读取直接补齐缺失的图片并写回缓存。
+  const complete = await transport.payloadOf(
+    messageRef('acc-1', 'INBOX', 22),
+  )
+  assert.equal(complete.body.inlineImages?.[0]?.contentId, 'pic')
+  assert.equal(complete.body.inlineImagesPending, undefined)
+  assert.match(
+    complete.body.inlineImages![0].dataUrl,
+    /^data:image\/png;base64,/,
+  )
+  const repaired = await store.readBody('acc-1', 'INBOX', 22, 100)
+  assert.equal(repaired?.inlineImages?.[0]?.contentId, 'pic')
+  assert.equal(repaired?.inlineImagesPending, undefined)
+})
+
+test('缓存条目的 contentId 被删除后，仍能从正文重新识别 cid', async () => {
+  const summary = summaryOf({
+    uid: 23,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<img src="cid:pic">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  await transport.payloadFastOf(messageRef('acc-1', 'INBOX', 23))
+  await transport.loadInlineImage(messageRef('acc-1', 'INBOX', 23), 'pic')
+  const cached = await store.readBody('acc-1', 'INBOX', 23, 100)
+
+  // 连缓存条目的 contentId 一起删除，只留下一段无主的 dataUrl；
+  // 同时塞一个损坏的 skipped 条目，确认缓存读取不会崩。
+  const broken = {
+    ...cached!,
+    inlineImages: cached!.inlineImages!.map(({ contentId, ...rest }) => {
+      void contentId
+      return rest
+    }),
+    inlineImagesSkipped: [{ reason: 'missing' }],
+  } as unknown as CachedBody
+  await store.write({ accountId: 'acc-1', folder: 'INBOX', uid: 23 }, broken)
+
+  // cid 的来源是正文 HTML，不依赖缓存条目；重新打开仍能识别并下载。
+  const reopened = await transport.payloadFastOf(
+    messageRef('acc-1', 'INBOX', 23),
+  )
+  assert.equal(reopened.body.inlineImages, undefined)
+  assert.equal(reopened.body.inlineImagesPending?.[0]?.contentId, 'pic')
+
+  const image = await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 23),
+    'pic',
+  )
+  assert.match(image.dataUrl, /^data:image\/png;base64,/)
+  const repaired = await store.readBody('acc-1', 'INBOX', 23, 100)
+  assert.equal(repaired?.inlineImages?.[0]?.contentId, 'pic')
 })
 
 test('按需加载图片缓存写入失败时仍返回图片并标记 cached=false', async () => {
