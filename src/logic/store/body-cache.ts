@@ -43,6 +43,8 @@ export interface BodyCacheLike {
   removeAccount(accountId: string): Promise<void>
   /** 按账号目录统计占用；dir 用 accountDirName(accountId) 匹配账号。 */
   usage(): Promise<BodyCacheUsage[]>
+  /** 列出文件夹下实际存在的正文缓存 UID；目录不存在时返回空数组。 */
+  listBodyUids(accountId: string, folder: string): Promise<number[]>
   /** 清空整个缓存目录，保留根目录本身。 */
   clearAll(): Promise<void>
   size(): Promise<number>
@@ -111,6 +113,9 @@ export class BodyCache implements BodyCacheLike {
         ...(Array.isArray(parsed.inlineImages)
           ? { inlineImages: parsed.inlineImages }
           : {}),
+        ...(Array.isArray(parsed.inlineImagesPending)
+          ? { inlineImagesPending: parsed.inlineImagesPending }
+          : {}),
         ...(Array.isArray(parsed.inlineImagesSkipped)
           ? { inlineImagesSkipped: parsed.inlineImagesSkipped }
           : {}),
@@ -174,6 +179,30 @@ export class BodyCache implements BodyCacheLike {
     return this.exclusive(accountId, async () => {
       await rm(this.accountDir(accountId), { recursive: true, force: true })
     })
+  }
+
+  /**
+   * 列出文件夹下实际存在的正文缓存 UID。
+   * 目录不存在（缓存从未写入或已被整体删除）视为空；其他读取错误向上抛，
+   * 避免把磁盘异常误判成“所有缓存都缺失”。
+   */
+  async listBodyUids(
+    accountId: string,
+    folder: string,
+  ): Promise<number[]> {
+    const bodies = join(this.folderDir(accountId, folder), 'bodies')
+    const names = await readdir(bodies).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [] as string[]
+      throw error
+    })
+    const uids: number[] = []
+    for (const name of names) {
+      // 写入使用 `<uid>.json.tmp` 临时名，只有完成 rename 的才是有效缓存。
+      if (!name.endsWith('.json')) continue
+      const uid = Number(name.slice(0, -'.json'.length))
+      if (Number.isInteger(uid) && uid > 0) uids.push(uid)
+    }
+    return uids
   }
 
   /** 按账号目录统计占用；目录名由 accountDirName 生成，调用方据此匹配账号。 */

@@ -94,6 +94,52 @@ test('cid 命中转 data URL；未命中生成占位并标记 inlineImagesOmitte
   assert.equal(result.inlineImagesOmitted, true)
 })
 
+test('待加载的 cid 渲染成 pending 占位而不是缺失', () => {
+  const result = sanitizeEmailHtml(
+    '<img src="cid:pending-1" alt="配图"><img src="cid:pending-1">',
+    {
+      inlineImages: [],
+      inlineImagesSkipped: [],
+      inlineImagesPending: [
+        {
+          contentId: 'pending-1',
+          part: '3',
+          contentType: 'image/png',
+          encoding: 'base64',
+          reportedSize: 100,
+          alt: '配图',
+        },
+      ],
+    },
+  )
+  assert.equal(
+    result.html.match(/data-inline-state="pending"/g)?.length,
+    2,
+  )
+  assert.ok(result.html.includes('data-inline-cid="pending-1"'))
+  assert.ok(!result.html.includes('data-inline-state="missing"'))
+  assert.ok(result.html.includes('alt="图片加载中…"'))
+  assert.equal(result.inlineImagesOmitted, true)
+})
+
+test('总量超出预算的 cid 渲染成可点击占位，不叫超大图片', () => {
+  const result = sanitizeEmailHtml('<img src="cid:total-1">', {
+    inlineImages: [],
+    inlineImagesSkipped: [
+      {
+        contentId: 'total-1',
+        part: '2',
+        contentType: 'image/png',
+        size: 400 * 1024,
+        reason: 'over_total',
+      },
+    ],
+  })
+  assert.ok(result.html.includes('data-inline-state="over_total"'))
+  assert.ok(result.html.includes('图片较多，点击加载'))
+  assert.equal(result.inlineImagesOmitted, true)
+})
+
 test('markInlineCids 时保留 cid 与 data URL 的对应关系', () => {
   const result = sanitizeEmailHtml('<img src="cid:inline-1" alt="图">', {
     inlineImages: [

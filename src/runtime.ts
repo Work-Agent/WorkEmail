@@ -117,7 +117,12 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     engine,
     store,
     local,
-    body: { payload: (ref) => transport.payloadOf(ref) },
+    body: {
+      payload: (ref) => transport.payloadOf(ref),
+      payloadFast: (ref) => transport.payloadFastOf(ref),
+      loadInlineImage: (ref, contentId) =>
+        transport.loadInlineImage(ref, contentId),
+    },
     bodyCache,
     dataDir: scope.dataDir,
     tempDir: scope.tempDir,

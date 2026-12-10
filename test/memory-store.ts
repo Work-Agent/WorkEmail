@@ -363,6 +363,23 @@ export class MemoryStore implements MailStore, BodyCacheLike {
     row.bodyBytes = cached ? bytes : 0
   }
 
+  async reconcileBodyCache(
+    accountId?: string,
+    folder?: string,
+  ): Promise<number> {
+    let changed = 0
+    for (const row of this.rows.values()) {
+      if (accountId && row.accountId !== accountId) continue
+      if (folder && row.folder !== folder) continue
+      if (!row.bodyCached || row.deletedAt !== undefined) continue
+      if (this.bodies.has(refKey(row))) continue
+      row.bodyCached = false
+      row.bodyBytes = 0
+      changed += 1
+    }
+    return changed
+  }
+
   async resetBodyCacheFlags(accountId?: string): Promise<number> {
     let changed = 0
     for (const row of this.rows.values()) {
@@ -459,6 +476,24 @@ export class MemoryStore implements MailStore, BodyCacheLike {
         this.bodies.delete(key)
       }
     }
+  }
+
+  async listBodyUids(
+    accountId: string,
+    folder: string,
+  ): Promise<number[]> {
+    const uids: number[] = []
+    for (const key of this.bodies.keys()) {
+      const [rowAccount, rowFolder, uid] = key.split('\u0000') as [
+        string,
+        string,
+        string,
+      ]
+      if (rowAccount !== accountId || rowFolder !== folder) continue
+      const parsed = Number(uid)
+      if (Number.isInteger(parsed) && parsed > 0) uids.push(parsed)
+    }
+    return uids
   }
 
   async usage(): Promise<BodyCacheUsage[]> {

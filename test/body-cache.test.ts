@@ -67,6 +67,32 @@ test('removeMany / removeFolder 删除对应文件', async () => {
   })
 })
 
+test('listBodyUids 只返回已完成的缓存文件，忽略临时文件与目录缺失', async () => {
+  await withCache(async (cache, root) => {
+    await cache.write(refOf(1), bodyOf('一'))
+    await cache.write(refOf(2), bodyOf('二'))
+    const bodies = join(
+      root,
+      'cache',
+      'acc-1',
+      'folders',
+      'INBOX',
+      'bodies',
+    )
+    // 写入中途的临时文件和无关文件都不算正文缓存。
+    await writeFile(join(bodies, '3.json.123.tmp'), '{}')
+    await writeFile(join(bodies, 'notes.txt'), 'x')
+
+    assert.deepEqual((await cache.listBodyUids('acc-1', 'INBOX')).sort(), [
+      1, 2,
+    ])
+    await cache.remove(refOf(1))
+    assert.deepEqual(await cache.listBodyUids('acc-1', 'INBOX'), [2])
+    // 从未写入或已整体删除的文件夹视为空。
+    assert.deepEqual(await cache.listBodyUids('acc-1', 'Archive'), [])
+  })
+})
+
 test('检测到 P0 index.json 时删除整个 cache 目录', async () => {
   const root = await mkdtemp(join(tmpdir(), 'email-body-cache-legacy-'))
   const legacy = join(root, 'cache', 'acc-1', 'folders', 'INBOX')

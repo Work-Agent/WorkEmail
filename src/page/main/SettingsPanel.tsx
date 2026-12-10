@@ -6,6 +6,7 @@
 import { useEffect, useState, type JSX } from 'react'
 import {
   Activity,
+  ChevronDown,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -67,6 +68,176 @@ interface AccountForm {
   idleEnabled: boolean
 }
 
+interface MailServerPreset {
+  id: string
+  label: string
+  imap: { host: string; port: number; secure: boolean }
+  smtp: { host: string; port: number; secure: boolean }
+}
+
+/**
+ * 常用邮箱服务商预设：只填服务器、端口和 TLS 开关，
+ * 用户名与密码仍由用户填写。端口以各家官方文档为准。
+ */
+const MAIL_SERVER_PRESETS: MailServerPreset[] = [
+  {
+    id: 'dingtalk',
+    label: '钉钉（阿里企业）邮箱',
+    imap: { host: 'imap.qiye.aliyun.com', port: 993, secure: true },
+    smtp: { host: 'smtp.qiye.aliyun.com', port: 465, secure: true },
+  },
+  {
+    id: 'qq',
+    label: 'QQ 邮箱',
+    imap: { host: 'imap.qq.com', port: 993, secure: true },
+    smtp: { host: 'smtp.qq.com', port: 465, secure: true },
+  },
+  {
+    id: 'exmail',
+    label: '腾讯企业邮',
+    imap: { host: 'imap.exmail.qq.com', port: 993, secure: true },
+    smtp: { host: 'smtp.exmail.qq.com', port: 465, secure: true },
+  },
+  {
+    id: '163',
+    label: '网易 163 邮箱',
+    imap: { host: 'imap.163.com', port: 993, secure: true },
+    smtp: { host: 'smtp.163.com', port: 465, secure: true },
+  },
+  {
+    id: '126',
+    label: '网易 126 邮箱',
+    imap: { host: 'imap.126.com', port: 993, secure: true },
+    smtp: { host: 'smtp.126.com', port: 465, secure: true },
+  },
+  {
+    id: 'qiye163',
+    label: '网易企业邮',
+    imap: { host: 'imap.qiye.163.com', port: 993, secure: true },
+    smtp: { host: 'smtp.qiye.163.com', port: 465, secure: true },
+  },
+  {
+    id: 'aliyun',
+    label: '阿里邮箱',
+    imap: { host: 'imap.aliyun.com', port: 993, secure: true },
+    smtp: { host: 'smtp.aliyun.com', port: 465, secure: true },
+  },
+  {
+    id: 'sina',
+    label: '新浪邮箱',
+    imap: { host: 'imap.sina.com', port: 993, secure: true },
+    smtp: { host: 'smtp.sina.com', port: 465, secure: true },
+  },
+  {
+    id: 'gmail',
+    label: 'Gmail',
+    imap: { host: 'imap.gmail.com', port: 993, secure: true },
+    smtp: { host: 'smtp.gmail.com', port: 465, secure: true },
+  },
+  {
+    id: 'outlook',
+    label: 'Outlook / Microsoft 365',
+    imap: { host: 'outlook.office365.com', port: 993, secure: true },
+    smtp: { host: 'smtp.office365.com', port: 587, secure: false },
+  },
+  {
+    id: 'icloud',
+    label: 'iCloud 邮箱',
+    imap: { host: 'imap.mail.me.com', port: 993, secure: true },
+    smtp: { host: 'smtp.mail.me.com', port: 587, secure: false },
+  },
+  {
+    id: 'yahoo',
+    label: 'Yahoo 邮箱',
+    imap: { host: 'imap.mail.yahoo.com', port: 993, secure: true },
+    smtp: { host: 'smtp.mail.yahoo.com', port: 465, secure: true },
+  },
+]
+
+interface PresetInputProps {
+  value: string
+  kind: 'imap' | 'smtp'
+  disabled: boolean
+  required?: boolean
+  placeholder: string
+  onChange(value: string): void
+  onPick(preset: MailServerPreset): void
+}
+
+/**
+ * 服务器地址输入框：保留手动输入，右侧箭头展开常用服务商；
+ * 选中后由调用方回填服务器、端口与 TLS，输入框本身只显示地址。
+ */
+function PresetInput({
+  value,
+  kind,
+  disabled,
+  required,
+  placeholder,
+  onChange,
+  onPick,
+}: PresetInputProps): JSX.Element {
+  const [open, setOpen] = useState(false)
+  return (
+    <div
+      className="preset-input"
+      onBlur={(event) => {
+        const next = event.relatedTarget
+        if (!(next instanceof Node) || !event.currentTarget.contains(next)) {
+          setOpen(false)
+        }
+      }}
+    >
+      <input
+        className="input"
+        value={value}
+        required={required}
+        disabled={disabled}
+        spellCheck={false}
+        placeholder={placeholder}
+        aria-label={kind === 'imap' ? 'IMAP 服务器' : 'SMTP 服务器'}
+        onChange={(event) => onChange(event.target.value)}
+      />
+      <button
+        type="button"
+        className="preset-toggle"
+        disabled={disabled}
+        aria-label="选择常用服务器"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <ChevronDown size={14} />
+      </button>
+      {open && (
+        <div className="preset-menu" role="listbox">
+          {MAIL_SERVER_PRESETS.map((preset) => {
+            const server = preset[kind]
+            const active = value.trim().toLowerCase() === server.host
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={`preset-item${active ? ' active' : ''}`}
+                onClick={() => {
+                  onPick(preset)
+                  setOpen(false)
+                }}
+              >
+                <span>{preset.label}</span>
+                <span className="preset-host">
+                  {server.host}:{server.port}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function emptyForm(): AccountForm {
   return {
     label: '',
@@ -100,7 +271,7 @@ function formOf(account: AccountInfo): AccountForm {
     imapSecure: account.imap.secure,
     imapLogin: account.imap.login,
     imapPassword: '',
-    smtpEnabled: Boolean(account.smtp),
+    smtpEnabled: account.smtp ? account.smtp.enabled !== false : false,
     smtpHost: account.smtp?.host ?? '',
     smtpPort: String(account.smtp?.port ?? 465),
     smtpSecure: account.smtp?.secure ?? true,
@@ -225,6 +396,23 @@ export function SettingsPanel({
     setFormNotice('')
   }
 
+  /** 常用服务商同时填充收信与发信服务器，任意一侧选择都保持成对。 */
+  function applyPreset(preset: MailServerPreset): void {
+    setForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            imapHost: preset.imap.host,
+            imapPort: String(preset.imap.port),
+            imapSecure: preset.imap.secure,
+            smtpHost: preset.smtp.host,
+            smtpPort: String(preset.smtp.port),
+            smtpSecure: preset.smtp.secure,
+          }
+        : prev,
+    )
+  }
+
   function inputOf(form: AccountForm): Record<string, unknown> | null {
     const email = form.email.trim()
     const imapHost = form.imapHost.trim()
@@ -248,7 +436,9 @@ export function SettingsPanel({
       return null
     }
     let smtp: Record<string, unknown> | undefined
-    if (form.smtpEnabled) {
+    // 开关只表示是否用于发信：关闭后已填写的服务器配置继续保存，
+    // 下次重新开启时不会丢；从未配置过则不必凭空写入。
+    if (form.smtpEnabled || form.smtpHost.trim()) {
       const smtpHost = form.smtpHost.trim() || imapHost
       const smtpPort = Number(form.smtpPort)
       // 留空一律使用邮箱地址，不回退到 IMAP 用户名（两者可以不同）。
@@ -262,6 +452,7 @@ export function SettingsPanel({
         port: smtpPort,
         secure: form.smtpSecure,
         login: smtpLogin,
+        ...(form.smtpEnabled ? {} : { enabled: false }),
       }
     }
     const intervalMinutes = Number(form.intervalMinutes)
@@ -442,7 +633,7 @@ export function SettingsPanel({
                   {account.smtp
                     ? `${account.smtp.login}@${account.smtp.host}:${account.smtp.port}${
                         account.smtp.secure ? ' · TLS' : ' · STARTTLS'
-                      }`
+                      }${account.smtp.enabled === false ? ' · 已停用' : ''}`
                     : '未配置（只能收信）'}
                 </span>
               </div>
@@ -694,25 +885,25 @@ export function SettingsPanel({
 
               <div className="settings-section">IMAP（收信）</div>
               <div className="settings-row">
-                <label className="compose-field">
+                <div className="compose-field">
                   <span className="compose-label">
                     服务器
                     <span className="required-mark" title="必填">
                       *
                     </span>
                   </span>
-                  <input
-                    className="input"
+                  <PresetInput
                     value={form.imapHost}
+                    kind="imap"
                     required
                     disabled={busy}
-                    spellCheck={false}
-                    placeholder="imap.example.com"
-                    onChange={(event) =>
-                      setForm({ ...form, imapHost: event.target.value })
+                    placeholder="下拉选择/手动输入"
+                    onChange={(value) =>
+                      setForm({ ...form, imapHost: value })
                     }
+                    onPick={applyPreset}
                   />
-                </label>
+                </div>
                 <label className="compose-field narrow">
                   <span className="compose-label">
                     端口
@@ -757,9 +948,24 @@ export function SettingsPanel({
                     disabled={busy || !secretsReady}
                     autoComplete="new-password"
                     placeholder="邮箱授权三方客户端密码"
-                    onChange={(event) =>
-                      setForm({ ...form, imapPassword: event.target.value })
-                    }
+                    onChange={(event) => {
+                      const value = event.target.value
+                      setForm((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              imapPassword: value,
+                              // SMTP 密码默认跟随 IMAP 密码；用户单独改过
+                              // SMTP 密码后不再覆盖。
+                              smtpPassword:
+                                !prev.smtpPassword ||
+                                prev.smtpPassword === prev.imapPassword
+                                  ? value
+                                  : prev.smtpPassword,
+                            }
+                          : prev,
+                      )
+                    }}
                   />
                 </label>
               </div>
@@ -785,87 +991,79 @@ export function SettingsPanel({
                       setForm({ ...form, smtpEnabled: event.target.checked })
                     }
                   />
-                  SMTP（发信）
+                  SMTP（发信；关闭后仅停用发信，配置保留）
                 </label>
               </div>
-              {form.smtpEnabled && (
-                <>
-                  <div className="settings-row">
-                    <label className="compose-field">
-                      <span className="compose-label">服务器</span>
-                      <input
-                        className="input"
-                        value={form.smtpHost}
-                        disabled={busy}
-                        spellCheck={false}
-                        placeholder={form.imapHost || 'smtp.example.com'}
-                        onChange={(event) =>
-                          setForm({ ...form, smtpHost: event.target.value })
-                        }
-                      />
-                    </label>
-                    <label className="compose-field narrow">
-                      <span className="compose-label">端口</span>
-                      <input
-                        className="input"
-                        value={form.smtpPort}
-                        disabled={busy}
-                        inputMode="numeric"
-                        onChange={(event) =>
-                          setForm({ ...form, smtpPort: event.target.value })
-                        }
-                      />
-                    </label>
-                  </div>
-                  <div className="settings-row">
-                    <label className="compose-field">
-                      <span className="compose-label">
-                        用户名（留空同邮箱地址）
-                      </span>
-                      <input
-                        className="input"
-                        value={form.smtpLogin}
-                        disabled={busy}
-                        spellCheck={false}
-                        placeholder={form.email || '留空则使用邮箱地址'}
-                        onChange={(event) =>
-                          setForm({ ...form, smtpLogin: event.target.value })
-                        }
-                      />
-                    </label>
-                    <label className="compose-field">
-                      <span className="compose-label">
-                        密码（留空使用 IMAP 密码）
-                      </span>
-                      <input
-                        className="input"
-                        type="password"
-                        value={form.smtpPassword}
-                        disabled={busy || !secretsReady}
-                        autoComplete="new-password"
-                        placeholder="留空使用 IMAP 密码"
-                        onChange={(event) =>
-                          setForm({
-                            ...form,
-                            smtpPassword: event.target.value,
-                          })
-                        }
-                      />
-                    </label>
-                  </div>
-                  <label className="compose-check">
-                    <input
-                      type="checkbox"
-                      checked={form.smtpSecure}
-                      disabled={busy}
-                      onChange={(event) =>
-                        setForm({ ...form, smtpSecure: event.target.checked })
-                      }
-                    />
-                    直接使用 TLS（465）；取消则强制 STARTTLS
-                  </label>
-                </>
-              )}
+              <div className="settings-row">
+                <div className="compose-field">
+                  <span className="compose-label">服务器</span>
+                  <PresetInput
+                    value={form.smtpHost}
+                    kind="smtp"
+                    disabled={busy}
+                    placeholder="下拉选择/手动输入"
+                    onChange={(value) => setForm({ ...form, smtpHost: value })}
+                    onPick={applyPreset}
+                  />
+                </div>
+                <label className="compose-field narrow">
+                  <span className="compose-label">端口</span>
+                  <input
+                    className="input"
+                    value={form.smtpPort}
+                    disabled={busy}
+                    inputMode="numeric"
+                    onChange={(event) =>
+                      setForm({ ...form, smtpPort: event.target.value })
+                    }
+                  />
+                </label>
+              </div>
+              <div className="settings-row">
+                <label className="compose-field">
+                  <span className="compose-label">用户名（留空同邮箱地址）</span>
+                  <input
+                    className="input"
+                    value={form.smtpLogin}
+                    disabled={busy}
+                    spellCheck={false}
+                    placeholder={form.email || '留空则使用邮箱地址'}
+                    onChange={(event) =>
+                      setForm({ ...form, smtpLogin: event.target.value })
+                    }
+                  />
+                </label>
+                <label className="compose-field">
+                  <span className="compose-label">
+                    密码（留空使用 IMAP 密码）
+                  </span>
+                  <input
+                    className="input"
+                    type="password"
+                    value={form.smtpPassword}
+                    disabled={busy || !secretsReady}
+                    autoComplete="new-password"
+                    placeholder="留空使用 IMAP 密码"
+                    onChange={(event) =>
+                      setForm({
+                        ...form,
+                        smtpPassword: event.target.value,
+                      })
+                    }
+                  />
+                </label>
+              </div>
+              <label className="compose-check">
+                <input
+                  type="checkbox"
+                  checked={form.smtpSecure}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setForm({ ...form, smtpSecure: event.target.checked })
+                  }
+                />
+                直接使用 TLS（465）；取消则强制 STARTTLS
+              </label>
 
               <div className="settings-section">同步策略</div>
               <div className="settings-row">

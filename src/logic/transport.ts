@@ -45,7 +45,9 @@ import type {
   EmailInlineImage,
   EmailInlineImageSkipped,
   InlineImageSkipReason,
+  LoadedInlineImage,
   MailAccount,
+  PendingInlineImage,
 } from '../shared/types'
 import { DEFAULT_ATTACHMENT_DIR } from '../shared/types'
 import { textOfHtml } from './body-view'
@@ -55,8 +57,11 @@ import {
   type NormalizedBody,
 } from './mime/body-parts'
 import {
+  inlineCandidateOf,
   MAX_INLINE_IMAGE_BYTES,
   MAX_INLINE_TOTAL_BYTES,
+  normalizeContentId,
+  pendingInlineImageOf,
   selectInlineImages,
   type InlineCandidate,
   type InlineSelection,
@@ -81,6 +86,12 @@ import type { ImapConnection } from './sync/connection'
 const MAX_PART_FETCH_BYTES = 4 * 1024 * 1024
 /** 内嵌图片每批 FETCH 数量。 */
 const INLINE_BATCH_SIZE = 4
+/**
+ * 用户点击正文占位后按需加载的单张上限（解码后）。
+ * 第一版先不改默认自动加载预算；这里沿用图片预览/另存链路的 5MB，
+ * 保证加载后的图片还能直接另存。
+ */
+const MAX_ON_DEMAND_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
 /** 给助手的摘要文本上限；正文全文仍可从 read 拿到。 */
 const MAX_GRAB_TEXT = 4000
 /** find / grep 单次返回上限；框架还会再限一次总数。 */
@@ -137,6 +148,13 @@ interface FetchedFile {
 
 export class EmailTransport implements ResourceAdapter {
   private readonly inflight = new Map<string, Promise<FetchOutcome>>()
+  /** 同一封邮件同一张图的并发点击共享一次下载。 */
+  private readonly inlineImageInflight = new Map<
+    string,
+    Promise<LoadedInlineImage>
+  >()
+  /** 同一封邮件的正文缓存读改写串行执行，避免并发点击丢图。 */
+  private readonly cacheWrites = new Map<string, Promise<unknown>>()
 
   /** 同一邮件同一 part 的并发下载去重；多个窗口/命令共享一次 IMAP 请求。 */
   private readonly attachmentInflight = new Map<string, Promise<FetchedFile>>()
@@ -250,7 +268,10 @@ export class EmailTransport implements ResourceAdapter {
         )
         .map((row) => summaryItem(row))
     }
-    const payload = await this.payloadOf(ref)
+    // 资源 Item 只含正文纯文本、附件元数据与头信息，不含 HTML 或内嵌图
+    // data URL；走首屏路径，避免宿主打开邮件时先完整下载全部内嵌图，
+    // 把唯一的 IMAP 串行队列占住，拖慢详情页正文。
+    const payload = await this.payloadFastOf(ref)
     const rows = await this.backend.store.listAttachments({
       accountId: payload.accountId,
       folder: payload.folder,
@@ -292,11 +313,74 @@ export class EmailTransport implements ResourceAdapter {
       parsed.folder,
       parsed.uid,
     )
+    const startedAt = Date.now()
     const outcome = await this.bodyOf(account, parsed.folder, summary)
+    this.backend.log(
+      `正文完整读取：UID ${summary.uid} 完成（图片 ${outcome.body.inlineImages?.length ?? 0}，待加载 ${outcome.body.inlineImagesPending?.length ?? 0}，耗时 ${Date.now() - startedAt}ms）`,
+    )
+    return this.payloadFrom(parsed.accountId, parsed.folder, outcome)
+  }
+
+  /**
+   * 详情页首屏使用的轻量 payload：正文一到就返回，内嵌图片列入
+   * inlineImagesPending 由页面逐张加载。无缓存时才发正文 FETCH；
+   * 缓存命中（包括上次没加载完的中间态）直接返回。
+   * 资源读取仍走 payloadOf，保证拿到完整内嵌图。
+   */
+  async payloadFastOf(ref: string): Promise<EmailBodyPayload> {
+    const parsed = this.parseRef(ref)
+    if (parsed.type !== 'message') {
+      throw new Error('邮件文件夹不支持直接读取')
+    }
+    const account = this.accountOf(parsed.accountId)
+    const summary = await this.messageOf(
+      parsed.accountId,
+      parsed.folder,
+      parsed.uid,
+    )
+    const startedAt = Date.now()
+    if (summary.bodyCached) {
+      const cached = await this.backend.bodyCache
+        .read(
+          {
+            accountId: parsed.accountId,
+            folder: parsed.folder,
+            uid: summary.uid,
+          },
+          summary.uidValidity,
+        )
+        .catch(() => null)
+      if (cached) {
+        // 缓存里的图片可能被手动删除；正文引用的 cid 仍在服务器结构中时
+        // 重新放回待加载队列，避免直接显示“引用已失效”。
+        const repaired = repairCachedInline(cached, summary.attachments)
+        this.backend.log(
+          `正文首屏：UID ${summary.uid} 缓存命中（图片 ${repaired.inlineImages?.length ?? 0}，待加载 ${repaired.inlineImagesPending?.length ?? 0}）`,
+        )
+        return this.payloadFrom(
+          parsed.accountId,
+          parsed.folder,
+          { body: bodyOfCache(repaired), summary, structureUpdated: false },
+        )
+      }
+    }
+    const outcome = await this.fetchOnceFast(account, parsed.folder, summary)
+    this.backend.log(
+      `正文首屏：UID ${summary.uid} 正文就绪（待加载图片 ${outcome.body.inlineImagesPending?.length ?? 0}，耗时 ${Date.now() - startedAt}ms）`,
+    )
+    return this.payloadFrom(parsed.accountId, parsed.folder, outcome)
+  }
+
+  private payloadFrom(
+    accountId: string,
+    folder: string,
+    outcome: FetchOutcome,
+  ): EmailBodyPayload {
+    const summary = outcome.summary
     return {
       schema: 1,
-      accountId: parsed.accountId,
-      folder: parsed.folder,
+      accountId,
+      folder,
       uid: summary.uid,
       uidValidity: summary.uidValidity,
       header: {
@@ -310,9 +394,156 @@ export class EmailTransport implements ResourceAdapter {
         date: summary.date,
       },
       body: outcome.body,
-      flags: [...outcome.summary.flags],
-      attachments: outcome.summary.attachments,
+      flags: [...summary.flags],
+      attachments: summary.attachments,
     }
+  }
+
+  /**
+   * 用户点击正文占位时按需加载一张内嵌图，并把结果写回正文缓存。
+   * 不走默认的自动加载预算，但仍限制单张 5MB、像素和真实格式；
+   * 缓存写失败时仍返回图片，由页面提示重开需要重新加载。
+   */
+  async loadInlineImage(
+    ref: string,
+    contentIdInput: string,
+  ): Promise<LoadedInlineImage> {
+    const parsed = this.parseRef(ref)
+    if (parsed.type !== 'message') {
+      throw new Error('邮件文件夹不支持直接读取')
+    }
+    const contentId = normalizeContentId(contentIdInput)
+    if (!contentId || contentId.length > 998) {
+      throw new Error('图片标识格式不正确')
+    }
+    const account = this.accountOf(parsed.accountId)
+    const summary = await this.messageOf(
+      parsed.accountId,
+      parsed.folder,
+      parsed.uid,
+    )
+    const key = `${parsed.accountId}\u0000${parsed.folder}\u0000${summary.uidValidity}\u0000${contentId.toLowerCase()}`
+    const running = this.inlineImageInflight.get(key)
+    if (running) return running
+    const task = this.loadInlineImageOnce(
+      account,
+      parsed.folder,
+      summary,
+      contentId,
+    )
+      .catch((error: unknown) => {
+        this.backend.log(
+          `内嵌图按需加载失败：UID ${summary.uid} ${contentId}：${describeError(error)}`,
+        )
+        throw error
+      })
+      .finally(() => {
+        this.inlineImageInflight.delete(key)
+      })
+    this.inlineImageInflight.set(key, task)
+    return task
+  }
+
+  private async loadInlineImageOnce(
+    account: MailAccount,
+    folder: string,
+    initial: MessageRow,
+    contentId: string,
+  ): Promise<LoadedInlineImage> {
+    const ref: MailRef = { accountId: account.id, folder, uid: initial.uid }
+    let summary = initial
+    let cached = await this.backend.bodyCache
+      .read(ref, summary.uidValidity)
+      .catch(() => null)
+    const cachedImage = findCachedInlineImage(cached, contentId)
+    if (cachedImage) {
+      this.backend.log(
+        `内嵌图按需加载：UID ${summary.uid} ${contentId} 缓存命中`,
+      )
+      return { ...cachedImage, cached: true }
+    }
+
+    let attachment = findInlineAttachment(summary.attachments, contentId)
+    if (!attachment) {
+      // 索引可能缺少最新结构：走一次正文入口刷新，再重新读索引与缓存。
+      await this.payloadOf(messageRef(account.id, folder, summary.uid))
+      summary = await this.messageOf(account.id, folder, summary.uid)
+      cached = await this.backend.bodyCache
+        .read(ref, summary.uidValidity)
+        .catch(() => null)
+      const refreshed = findCachedInlineImage(cached, contentId)
+      if (refreshed) return { ...refreshed, cached: true }
+      attachment = findInlineAttachment(summary.attachments, contentId)
+      if (!attachment) throw new Error('图片不存在或已不是内嵌图片')
+    }
+
+    const encodedLimit = encodedInlineImageLimit(
+      MAX_ON_DEMAND_INLINE_IMAGE_BYTES,
+    )
+    const sizeLimit = MAX_ON_DEMAND_INLINE_IMAGE_BYTES / 1024 / 1024
+    if (attachment.size > encodedLimit) {
+      throw new Error(`图片超过 ${sizeLimit} MB，无法在正文加载`)
+    }
+    const part = attachment.part
+    if (part.length > 64 || !/^[0-9]+(?:\.[0-9]+)*$/.test(part)) {
+      throw new Error('图片标识格式不正确')
+    }
+
+    const connection = await this.backend.connection(account.id)
+    if (!connection) throw new Error('邮件账号不可用')
+    const response = await connection.withMailbox(folder, (client) =>
+      client.fetchOne(
+        summary.uid,
+        {
+          bodyParts: [
+            { key: part.toUpperCase(), maxLength: encodedLimit + 1 },
+          ],
+        },
+        { uid: true },
+      ),
+    )
+    const raw =
+      response === false
+        ? undefined
+        : bufferOf(response.bodyParts, part.toUpperCase())
+    if (!raw) throw new Error('服务器未返回图片内容')
+    if (raw.length >= encodedLimit + 1) {
+      throw new Error(`图片超过 ${sizeLimit} MB，无法在正文加载`)
+    }
+    const decoded = decodePartBytes(raw, {
+      encoding: attachment.encoding,
+      maxBytes: MAX_ON_DEMAND_INLINE_IMAGE_BYTES,
+    })
+    if (decoded.truncated) {
+      throw new Error(`图片超过 ${sizeLimit} MB，无法在正文加载`)
+    }
+    const checked = checkImage(decoded.bytes, attachment.contentType)
+    if (checked.type === 'unsafe') {
+      throw new Error('图片内容与声明类型不符')
+    }
+    if (checked.type === 'bomb') throw new Error('图片尺寸异常')
+
+    const skipped = cached?.inlineImagesSkipped?.find(
+      (item) =>
+        typeof item.contentId === 'string' &&
+        item.contentId.toLowerCase() === contentId.toLowerCase(),
+    )
+    const image: EmailInlineImage = {
+      contentId,
+      contentType: checked.contentType,
+      size: decoded.bytes.length,
+      ...(skipped?.alt ? { alt: skipped.alt } : {}),
+      dataUrl: `data:${checked.contentType};base64,${decoded.bytes.toString('base64')}`,
+    }
+    const cachedOk = await this.cacheLoadedInlineImage(
+      ref,
+      summary.uidValidity,
+      image,
+    )
+    this.backend.log(
+      `内嵌图按需加载：UID ${summary.uid} ${contentId} 完成（${decoded.bytes.length} 字节，缓存=${cachedOk ? '是' : '否'}）`,
+    )
+    return { ...image, cached: cachedOk }
   }
 
   /**
@@ -760,7 +991,17 @@ export class EmailTransport implements ResourceAdapter {
         summary.uidValidity,
       )
       if (cached) {
-        return { body: bodyOfCache(cached), summary, structureUpdated: false }
+        // 渐进式缓存只拉了部分图片，或缓存图片被手动删除：完整读取
+        // 先把缺失图片补齐再返回。
+        const repaired = repairCachedInline(cached, summary.attachments)
+        if (repaired.inlineImagesPending?.length) {
+          return this.completeCachedBody(account, folder, summary, repaired)
+        }
+        return {
+          body: bodyOfCache(repaired),
+          summary,
+          structureUpdated: false,
+        }
       }
     }
     return this.fetchOnce(account, folder, summary)
@@ -775,6 +1016,22 @@ export class EmailTransport implements ResourceAdapter {
     const running = this.inflight.get(key)
     if (running) return running
     const task = this.fetchBody(account, folder, summary).finally(() => {
+      this.inflight.delete(key)
+    })
+    this.inflight.set(key, task)
+    return task
+  }
+
+  /** 首屏路径单独去重：不能与完整读取共享 Promise，否则会拿到未补图的正文。 */
+  private fetchOnceFast(
+    account: MailAccount,
+    folder: string,
+    summary: MessageRow,
+  ): Promise<FetchOutcome> {
+    const key = `${account.id}\u0000${folder}\u0000${summary.uidValidity}\u0000${summary.uid}\u0000fast`
+    const running = this.inflight.get(key)
+    if (running) return running
+    const task = this.fetchBodyFast(account, folder, summary).finally(() => {
       this.inflight.delete(key)
     })
     this.inflight.set(key, task)
@@ -797,9 +1054,78 @@ export class EmailTransport implements ResourceAdapter {
     return outcome
   }
 
+  /** 正文先返回：跳过内嵌图 FETCH，把候选写进缓存供后续逐张加载。 */
+  private async fetchBodyFast(
+    account: MailAccount,
+    folder: string,
+    summary: MessageRow,
+  ): Promise<FetchOutcome> {
+    const connection = await this.backend.connection(account.id)
+    if (!connection) {
+      throw new Error('邮件账号不可用：请检查账号是否启用以及密码是否已保存')
+    }
+    const outcome = await connection.withMailbox(folder, (client) =>
+      this.fetchBodyInMailbox(client, summary, true),
+    )
+    await this.persist(account.id, folder, outcome)
+    return outcome
+  }
+
+  /**
+   * 中间态缓存补齐：只拉 inlineImagesPending 里的图片，不重下正文。
+   * 离线或补齐失败时退回带加载占位的正文，保证正文仍可读。
+   */
+  private async completeCachedBody(
+    account: MailAccount,
+    folder: string,
+    summary: MessageRow,
+    cached: CachedBody,
+  ): Promise<FetchOutcome> {
+    const pending = cached.inlineImagesPending ?? []
+    if (!cached.html || pending.length === 0) {
+      return { body: bodyOfCache(cached), summary, structureUpdated: false }
+    }
+    try {
+      const connection = await this.backend.connection(account.id)
+      if (!connection) throw new Error('邮件账号不可用')
+      const selection: InlineSelection = {
+        candidates: pending.map(inlineCandidateOf),
+        skipped: cached.inlineImagesSkipped ?? [],
+      }
+      const fetched = await connection.withMailbox(folder, (client) =>
+        this.fetchInlineImages(client, summary.uid, selection),
+      )
+      const images = mergeInlineImages(
+        cached.inlineImages ?? [],
+        fetched.images,
+      )
+      const skipped = dedupeSkipped(fetched.skipped)
+      const body: EmailBody = {
+        text: cached.text,
+        ...(cached.html ? { html: cached.html } : {}),
+        ...(images.length > 0 ? { inlineImages: images } : {}),
+        ...(skipped.length > 0 ? { inlineImagesSkipped: skipped } : {}),
+        textTruncated: cached.textTruncated,
+        htmlTruncated: cached.htmlTruncated,
+        ...(cached.htmlOmitted ? { htmlOmitted: cached.htmlOmitted } : {}),
+        ...(skipped.length > 0 ? { inlineImagesOmitted: true } : {}),
+      }
+      await this.persist(account.id, folder, {
+        body,
+        summary,
+        structureUpdated: false,
+      })
+      return { body, summary, structureUpdated: false }
+    } catch (error) {
+      this.backend.log(`内嵌图片补齐失败：${describeError(error)}`)
+      return { body: bodyOfCache(cached), summary, structureUpdated: false }
+    }
+  }
+
   private async fetchBodyInMailbox(
     client: ImapFlow,
     summary: MessageRow,
+    deferInlineImages = false,
   ): Promise<FetchOutcome> {
     let current = summary
     let bodyParts = summary.bodyParts
@@ -902,16 +1228,22 @@ export class EmailTransport implements ResourceAdapter {
     }
 
     let inlineImages: EmailInlineImage[] = []
+    let inlineImagesPending: PendingInlineImage[] = []
     let inlineImagesSkipped: EmailInlineImageSkipped[] = []
     if (html) {
       const selection = selectInlineImages(html, attachments)
-      const fetched = await this.fetchInlineImages(
-        client,
-        current.uid,
-        selection,
-      )
-      inlineImages = fetched.images
-      inlineImagesSkipped = fetched.skipped
+      if (deferInlineImages) {
+        inlineImagesPending = selection.candidates.map(pendingInlineImageOf)
+        inlineImagesSkipped = selection.skipped
+      } else {
+        const fetched = await this.fetchInlineImages(
+          client,
+          current.uid,
+          selection,
+        )
+        inlineImages = fetched.images
+        inlineImagesSkipped = fetched.skipped
+      }
     }
 
     // 只有 HTML 的邮件也要落一份纯文本：cache、DB 的 body_text、sidecar、
@@ -920,6 +1252,9 @@ export class EmailTransport implements ResourceAdapter {
       const sanitized = sanitizeEmailHtml(html, {
         inlineImages,
         inlineImagesSkipped,
+        ...(inlineImagesPending.length > 0
+          ? { inlineImagesPending }
+          : {}),
       })
       if (sanitized.html) text = textOfHtml(sanitized.html)
     }
@@ -928,6 +1263,7 @@ export class EmailTransport implements ResourceAdapter {
       text,
       ...(html ? { html } : {}),
       ...(inlineImages.length > 0 ? { inlineImages } : {}),
+      ...(inlineImagesPending.length > 0 ? { inlineImagesPending } : {}),
       ...(inlineImagesSkipped.length > 0 ? { inlineImagesSkipped } : {}),
       textTruncated,
       htmlTruncated,
@@ -1030,7 +1366,8 @@ export class EmailTransport implements ResourceAdapter {
       for (const candidate of batch) {
         const remaining = MAX_INLINE_TOTAL_BYTES - fetchedBytes
         if (remaining <= 0) {
-          skipped.push(skipOf(candidate, 'over_budget'))
+          // 总量已满，后续单张并不一定大。
+          skipped.push(skipOf(candidate, 'over_total'))
           continue
         }
         const key = candidate.part.toUpperCase()
@@ -1068,7 +1405,16 @@ export class EmailTransport implements ResourceAdapter {
         const request = requests.find((item) => item.key === key)
         const maxLength = request?.maxLength ?? MAX_INLINE_IMAGE_BYTES + 1
         if (raw.length >= maxLength) {
-          skipped.push(skipOf(candidate, 'over_budget', raw.length))
+          // maxLength 被总量剩余预算压低时是总量超限，否则才是单张超限。
+          skipped.push(
+            skipOf(
+              candidate,
+              maxLength < MAX_INLINE_IMAGE_BYTES + 1
+                ? 'over_total'
+                : 'over_budget',
+              raw.length,
+            ),
+          )
           continue
         }
         const decoded = decodePartBytes(raw, {
@@ -1099,7 +1445,8 @@ export class EmailTransport implements ResourceAdapter {
 
       if (fetchedBytes >= MAX_INLINE_TOTAL_BYTES) {
         for (const rest of candidates.slice(offset + INLINE_BATCH_SIZE)) {
-          skipped.push(skipOf(rest, 'over_budget'))
+          // 整封总量用完，剩余图片转为可点击占位。
+          skipped.push(skipOf(rest, 'over_total'))
         }
         break
       }
@@ -1107,8 +1454,114 @@ export class EmailTransport implements ResourceAdapter {
     return { images, skipped }
   }
 
-  /** 返回缓存文件是否写入成功；调用方据此决定是否需要抛错。 */
-  private async persist(
+  /**
+   * 把单张已加载的内嵌图合并进正文缓存；同封邮件的写操作串行，
+   * 避免两张图并发点击时互相覆盖。缓存本身不存在时返回 false：
+   * 正文先返回的路径已经先写过缓存，不需要也不应从队列内重入正文入口。
+   */
+  private cacheLoadedInlineImage(
+    ref: MailRef,
+    uidValidity: number,
+    image: EmailInlineImage,
+  ): Promise<boolean> {
+    const key = `${ref.accountId}\u0000${ref.folder}\u0000${ref.uid}`
+    return this.enqueueCacheWrite(key, async () => {
+      const current = await this.backend.bodyCache
+        .read(ref, uidValidity)
+        .catch(() => null)
+      if (!current?.html) return false
+
+      // 手动编辑缓存可能留下缺 contentId 的条目，写回时直接丢弃。
+      const images = (current.inlineImages ?? []).filter(
+        (item) =>
+          typeof item.contentId === 'string' && item.contentId.length > 0,
+      )
+      const index = images.findIndex(
+        (item) =>
+          item.contentId.toLowerCase() === image.contentId.toLowerCase(),
+      )
+      if (index >= 0) images[index] = image
+      else images.push(image)
+      const skipped = (current.inlineImagesSkipped ?? []).filter(
+        (item) =>
+          typeof item.contentId === 'string' &&
+          item.contentId.length > 0 &&
+          item.contentId.toLowerCase() !== image.contentId.toLowerCase(),
+      )
+      const pending = (current.inlineImagesPending ?? []).filter(
+        (item) =>
+          typeof item.contentId === 'string' &&
+          item.contentId.length > 0 &&
+          item.contentId.toLowerCase() !== image.contentId.toLowerCase(),
+      )
+      const {
+        inlineImagesSkipped: _skipped,
+        inlineImagesPending: _pending,
+        inlineImagesOmitted: _omitted,
+        fetchedAt: _fetchedAt,
+        ...rest
+      } = current
+      const next: CachedBody = {
+        ...rest,
+        inlineImages: images,
+        ...(pending.length > 0 ? { inlineImagesPending: pending } : {}),
+        ...(skipped.length > 0
+          ? { inlineImagesSkipped: skipped, inlineImagesOmitted: true }
+          : {}),
+        fetchedAt: Date.now(),
+      }
+      try {
+        const bytes = await this.backend.bodyCache.write(ref, next)
+        await this.backend.store
+          .setBodyCache(ref, true, bytes)
+          .catch((error: unknown) => {
+            this.backend.log(
+              `正文缓存标记写入失败：${describeError(error)}`,
+            )
+          })
+        return true
+      } catch (error) {
+        this.backend.log(
+          `内嵌图片缓存写入失败：${describeError(error)}`,
+        )
+        return false
+      }
+    })
+  }
+
+  /** 同一封邮件的缓存读改写串行执行，前一次失败不阻塞后一次。 */
+  private enqueueCacheWrite<T>(
+    key: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.cacheWrites.get(key) ?? Promise.resolve()
+    const run = previous.then(task, task)
+    const guard = run.catch(() => undefined)
+    this.cacheWrites.set(key, guard)
+    void guard.finally(() => {
+      if (this.cacheWrites.get(key) === guard) {
+        this.cacheWrites.delete(key)
+      }
+    })
+    return run
+  }
+
+  /**
+   * 返回缓存文件是否写入成功；调用方据此决定是否需要抛错。
+   * 与逐张写回共用同一封邮件的写队列，避免读改写互相覆盖。
+   */
+  private persist(
+    accountId: string,
+    folder: string,
+    outcome: FetchOutcome,
+  ): Promise<boolean> {
+    const key = `${accountId}\u0000${folder}\u0000${outcome.summary.uid}`
+    return this.enqueueCacheWrite(key, () =>
+      this.persistOnce(accountId, folder, outcome),
+    )
+  }
+
+  private async persistOnce(
     accountId: string,
     folder: string,
     outcome: FetchOutcome,
@@ -1124,12 +1577,26 @@ export class EmailTransport implements ResourceAdapter {
           )
         })
     }
+    // 首屏路径可能与完整读取并发；中间态不能覆盖已有的完整缓存。
+    const existing = await this.backend.bodyCache
+      .read(ref, summary.uidValidity)
+      .catch(() => null)
+    if (
+      existing &&
+      !existing.inlineImagesPending?.length &&
+      body.inlineImagesPending?.length
+    ) {
+      return true
+    }
     const cached: CachedBody = {
       schema: 2,
       uidValidity: summary.uidValidity,
       text: body.text,
       ...(body.html ? { html: body.html } : {}),
       ...(body.inlineImages ? { inlineImages: body.inlineImages } : {}),
+      ...(body.inlineImagesPending?.length
+        ? { inlineImagesPending: body.inlineImagesPending }
+        : {}),
       ...(body.inlineImagesSkipped
         ? { inlineImagesSkipped: body.inlineImagesSkipped }
         : {}),
@@ -1468,22 +1935,123 @@ function bufferOf(
   )
 }
 
+/**
+ * 缓存缺图自愈：缓存里的内嵌图被删除后，正文中的 cid 仍可能对应服务器
+ * 结构里的内嵌附件。重新选一遍缺失的 cid 放回待加载队列，首屏可继续
+ * 逐张加载；完整读取则走 completeCachedBody 直接补齐。
+ */
+function repairCachedInline(
+  cached: CachedBody,
+  attachments: AttachmentMeta[],
+): CachedBody {
+  // contentId 与 dataUrl 都有效的条目才算已加载；手动编辑缓存留下的
+  // 半截条目按缺失处理，重新拉取。
+  const validImages = (cached.inlineImages ?? []).filter(
+    (image) =>
+      typeof image.contentId === 'string' &&
+      image.contentId.length > 0 &&
+      typeof image.dataUrl === 'string' &&
+      image.dataUrl.length > 0,
+  )
+  const cachedSkipped = (cached.inlineImagesSkipped ?? []).filter(
+    (item) => typeof item.contentId === 'string' && item.contentId.length > 0,
+  )
+  const cachedPending = (cached.inlineImagesPending ?? []).filter(
+    (item) => typeof item.contentId === 'string' && item.contentId.length > 0,
+  )
+  const base: CachedBody = { ...cached }
+  if (validImages.length > 0) base.inlineImages = validImages
+  else delete base.inlineImages
+  if (cachedSkipped.length > 0) base.inlineImagesSkipped = cachedSkipped
+  else delete base.inlineImagesSkipped
+  if (cachedPending.length > 0) base.inlineImagesPending = cachedPending
+  else delete base.inlineImagesPending
+  if (!cached.html || attachments.length === 0) return base
+
+  // cid 的源头是正文 HTML（<img src="cid:...">）；缓存图片条目只记录
+  // 已下载结果，删掉条目里的 contentId 也不影响重新识别。
+  const known = new Set<string>()
+  for (const image of validImages) {
+    known.add(image.contentId.toLowerCase())
+  }
+  for (const item of cachedSkipped) {
+    known.add(item.contentId.toLowerCase())
+  }
+  for (const item of cachedPending) {
+    known.add(item.contentId.toLowerCase())
+  }
+
+  const selection = selectInlineImages(cached.html, attachments)
+  const pending = selection.candidates.filter(
+    (item) => !known.has(item.contentId.toLowerCase()),
+  )
+  const skipped = selection.skipped.filter(
+    (item) => !known.has(item.contentId.toLowerCase()),
+  )
+  if (pending.length === 0 && skipped.length === 0) return base
+
+  const nextPending = [
+    ...cachedPending,
+    ...pending.map(pendingInlineImageOf),
+  ]
+  const nextSkipped = dedupeSkipped([...cachedSkipped, ...skipped])
+  return {
+    ...base,
+    ...(nextPending.length > 0 ? { inlineImagesPending: nextPending } : {}),
+    ...(nextSkipped.length > 0 ? { inlineImagesSkipped: nextSkipped } : {}),
+    inlineImagesOmitted: true,
+  }
+}
+
 function bodyOfCache(cached: CachedBody): EmailBody {
   const inlineImagesSkipped = cached.inlineImagesSkipped ?? []
+  const inlineImagesPending = cached.inlineImagesPending ?? []
   return {
     text: cached.text,
     ...(cached.html ? { html: cached.html } : {}),
     ...(cached.inlineImages?.length
       ? { inlineImages: cached.inlineImages }
       : {}),
+    ...(inlineImagesPending.length
+      ? { inlineImagesPending }
+      : {}),
     ...(inlineImagesSkipped.length ? { inlineImagesSkipped } : {}),
     textTruncated: cached.textTruncated,
     htmlTruncated: cached.htmlTruncated,
     ...(cached.htmlOmitted ? { htmlOmitted: cached.htmlOmitted } : {}),
-    ...(cached.inlineImagesOmitted || inlineImagesSkipped.length
+    ...(cached.inlineImagesOmitted ||
+    inlineImagesSkipped.length ||
+    inlineImagesPending.length
       ? { inlineImagesOmitted: true }
       : {}),
   }
+}
+
+/** 合并已加载图片，同一 contentId 后到的覆盖先到的。 */
+function mergeInlineImages(
+  current: EmailInlineImage[],
+  incoming: EmailInlineImage[],
+): EmailInlineImage[] {
+  const byId = new Map<string, EmailInlineImage>()
+  for (const image of [...current, ...incoming]) {
+    byId.set(image.contentId.toLowerCase(), image)
+  }
+  return [...byId.values()]
+}
+
+/** 跳过条目按 contentId 去重，同一张图只保留一条原因。 */
+function dedupeSkipped(
+  items: EmailInlineImageSkipped[],
+): EmailInlineImageSkipped[] {
+  const seen = new Set<string>()
+  const result: EmailInlineImageSkipped[] = []
+  for (const item of items) {
+    const key = item.contentId.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(item)
+  }
+  return result
 }
 
 function skipOf(
@@ -1493,8 +2061,11 @@ function skipOf(
 ): EmailInlineImageSkipped {
   return {
     contentId: candidate.contentId,
-    // 只有 over_budget 条目带 part，供 P1 的预览/保存入口使用。
-    ...(reason === 'over_budget' ? { part: candidate.part } : {}),
+    // 只有可点击加载的 over_budget / over_total 条目带 part，
+    // 供预览/保存入口使用。
+    ...(reason === 'over_budget' || reason === 'over_total'
+      ? { part: candidate.part }
+      : {}),
     contentType: candidate.contentType,
     size: Math.max(candidate.reportedSize, actualSize),
     ...(candidate.alt ? { alt: candidate.alt } : {}),
@@ -1504,4 +2075,34 @@ function skipOf(
 
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? '未知错误')
+}
+
+/** base64 传输字节上限：4/3 膨胀，外加换行与头部余量。 */
+function encodedInlineImageLimit(decoded: number): number {
+  return Math.ceil(decoded / 3) * 4 + Math.ceil(decoded / 57) * 2 + 4096
+}
+
+function findInlineAttachment(
+  attachments: AttachmentMeta[],
+  contentId: string,
+): AttachmentMeta | undefined {
+  const key = contentId.toLowerCase()
+  return attachments.find(
+    (item) =>
+      item.isInline &&
+      item.contentId !== undefined &&
+      normalizeContentId(item.contentId).toLowerCase() === key,
+  )
+}
+
+function findCachedInlineImage(
+  cached: CachedBody | null,
+  contentId: string,
+): EmailInlineImage | undefined {
+  const key = contentId.toLowerCase()
+  return cached?.inlineImages?.find(
+    (item) =>
+      typeof item.contentId === 'string' &&
+      item.contentId.toLowerCase() === key,
+  )
 }

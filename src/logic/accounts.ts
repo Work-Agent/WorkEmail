@@ -91,6 +91,14 @@ function endpoint(value: unknown): MailAccount['imap'] | null {
   }
 }
 
+/** SMTP 端点额外保留 enabled 标志；缺省 true 不写冗余字段。 */
+function smtpEndpoint(value: unknown): NonNullable<MailAccount['smtp']> | null {
+  const base = endpoint(value)
+  if (!base) return null
+  const raw = value as Record<string, unknown>
+  return raw['enabled'] === false ? { ...base, enabled: false } : base
+}
+
 /** 校验并规范化单个账号；不合法返回 null（由调用方丢弃并计数）。 */
 export function validateAccount(value: unknown): MailAccount | null {
   if (!value || typeof value !== 'object') return null
@@ -99,7 +107,7 @@ export function validateAccount(value: unknown): MailAccount | null {
   const email = text(raw['email'])
   const imap = endpoint(raw['imap'])
   if (!id || !email || !imap) return null
-  const smtp = endpoint(raw['smtp'])
+  const smtp = smtpEndpoint(raw['smtp'])
   const sync = normalizeSyncConfig(raw['sync'])
   const displayName = text(raw['displayName'])
   return {

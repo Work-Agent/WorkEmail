@@ -26,9 +26,10 @@ import type {
   EmailAddress,
   EmailBodyPayload,
   EmailInlineImageSkipped,
+  LoadedInlineImage,
   MailAccount,
 } from '../shared/types'
-import { ATTACHMENT_DIR_KEY } from '../shared/types'
+import { ATTACHMENT_DIR_KEY, isSmtpEnabled } from '../shared/types'
 import { accountDirName, type BodyCacheLike } from './store/body-cache'
 import type {
   FolderState,
@@ -87,6 +88,7 @@ export const EMAIL_COMMANDS = {
   'mail.search': { summary: '搜索邮件' },
   'mail.message': { summary: '读取单封元数据' },
   'mail.body': { summary: '读取单封正文视图' },
+  'mail.body.fast': { summary: '读取单封正文视图（不等待内嵌图）' },
   'mail.folders': { summary: '从服务器枚举文件夹' },
   'mail.sync': { summary: '同步邮件标题' },
   'mail.loadMore': { summary: '从服务器加载更早的邮件' },
@@ -105,6 +107,7 @@ export const EMAIL_COMMANDS = {
   'mail.attachment.export': { summary: '导出附件到插件临时区' },
   'mail.attachment.preview': { summary: '预览位图附件' },
   'mail.inlineImage.saveTo': { summary: '另存正文内嵌图片' },
+  'mail.inlineImages.load': { summary: '按需加载超出预算的内嵌图片' },
   'mail.remoteImage.saveTo': { summary: '另存已加载的远程图片' },
   'mail.tempImage.write': { summary: '写入写信内嵌图片' },
   'mail.tempImage.clear': { summary: '清理写信临时图片' },
@@ -168,7 +171,16 @@ export interface EmailPageApiDeps {
   /** 联系人与草稿；生产环境为 LocalStore，与主存储共用同一个 worker。 */
   local: ContactsStore & DraftsStore
   /** 正文入口：与详情页共用缓存与按需拉取，不额外暴露 store/连接。 */
-  body: { payload(ref: string): Promise<EmailBodyPayload> }
+  body: {
+    payload(ref: string): Promise<EmailBodyPayload>
+    /** 正文先返回、内嵌图列入 pending，供详情页逐张加载。 */
+    payloadFast(ref: string): Promise<EmailBodyPayload>
+    /** 用户点击正文占位后加载单张内嵌图，并写回正文缓存。 */
+    loadInlineImage(
+      ref: string,
+      contentId: string,
+    ): Promise<LoadedInlineImage>
+  }
   /** 移动/永久删除后清理源邮件正文缓存；缓存统计与手动清理也走这里。 */
   bodyCache: Pick<
     BodyCacheLike,
@@ -352,7 +364,31 @@ export function createEmailPageApi(
       }
       const row = await deps.store.getMessage(ref)
       if (!row) throw new Error('邮件不存在或尚未同步')
+      deps.log(`页面请求完整正文：UID ${row.uid}`)
       const payload = await readPayload(deps, ref)
+      const view = bodyViewOf(payload, {
+        markInlineCids: raw['markInlineCids'] === true,
+      })
+      return {
+        ref: messageRef(row.accountId, row.folder, row.uid),
+        ...view,
+      }
+    },
+
+    /**
+     * 详情页首屏：正文先返回，内嵌图片以 pending 占位，由页面逐张加载。
+     * 资源读取与写信引用仍走 mail.body，保证拿到完整图片。
+     */
+    'mail.body.fast': async (input) => {
+      const raw = objectOf(input)
+      const ref = messageRefOf(raw['ref'])
+      if (!deps.engine.account(ref.accountId)) {
+        throw new Error('邮件账号不存在')
+      }
+      const row = await deps.store.getMessage(ref)
+      if (!row) throw new Error('邮件不存在或尚未同步')
+      deps.log(`页面请求首屏正文：UID ${row.uid}`)
+      const payload = await readPayload(deps, ref, true)
       const view = bodyViewOf(payload, {
         markInlineCids: raw['markInlineCids'] === true,
       })
@@ -444,6 +480,13 @@ export function createEmailPageApi(
       const raw = objectOf(input)
       const accountId = requireAccount(deps.engine, raw['accountId'])
       const folder = folderOf(raw['folder'], 'INBOX')
+      // 统计前核对缓存文件：手动删除的缓存不核对会被误算作已同步，
+      // 界面上的同步按钮也会一直不可点。核对失败沿用现有标记。
+      try {
+        await deps.store.reconcileBodyCache(accountId, folder)
+      } catch (error) {
+        deps.log(`正文缓存核对失败：${describeError(error)}`)
+      }
       return deps.store.bodySyncPlan(accountId, folder)
     },
 
@@ -739,6 +782,25 @@ export function createEmailPageApi(
     },
 
     /**
+     * 超出自动预算的内嵌图片按需加载：只取这一张，成功后写回正文缓存，
+     * 下次打开邮件直接命中缓存；远程图片仍走各自的授权流程。
+     */
+    'mail.inlineImages.load': async (input) => {
+      const raw = objectOf(input)
+      const ref = messageRefOf(raw['ref'])
+      const contentId = normalizeContentId(
+        requireText(raw['contentId'], '缺少图片标识'),
+      )
+      if (!contentId || contentId.length > 998) {
+        throw new Error('图片标识格式不正确')
+      }
+      return deps.body.loadInlineImage(
+        messageRef(ref.accountId, ref.folder, ref.uid),
+        contentId,
+      )
+    },
+
+    /**
      * 远程图片另存：页面已经把代理加载得到的 data URL 留在内存里，
      * 这里只校验它属于当前正文并写盘，不再发起任何网络请求。
      */
@@ -832,7 +894,9 @@ export function createEmailPageApi(
       if (!account) throw new Error('邮件账号不存在')
       // 停用只影响宿主侧的同步与发送入口；密钥仍在本地，必须显式拦截。
       if (!account.enabled) throw new Error('邮件账号已停用')
-      if (!account.smtp) throw new Error('该账号未配置 SMTP 服务器')
+      if (!isSmtpEnabled(account)) {
+        throw new Error('该账号未启用 SMTP 发信，请先在设置中启用')
+      }
       const password =
         (await deps.secrets
           .get(smtpSecretKey(accountId))
@@ -1052,10 +1116,15 @@ export function createEmailPageApi(
 async function readPayload(
   deps: EmailPageApiDeps,
   ref: MailRef,
+  fast = false,
 ): Promise<EmailBodyPayload> {
-  const payload = await deps.body.payload(
-    messageRef(ref.accountId, ref.folder, ref.uid),
-  )
+  const payload = fast
+    ? await deps.body.payloadFast(
+        messageRef(ref.accountId, ref.folder, ref.uid),
+      )
+    : await deps.body.payload(
+        messageRef(ref.accountId, ref.folder, ref.uid),
+      )
   if (
     !payload ||
     payload.schema !== 1 ||
@@ -1090,7 +1159,9 @@ function attachmentOf(
   if (!attachment) throw new Error('附件不存在')
   if (!attachment.isInline) return attachment
   const skipped = (payload.body.inlineImagesSkipped ?? []).some(
-    (item) => item.part === part && item.reason === 'over_budget',
+    (item) =>
+      item.part === part &&
+      (item.reason === 'over_budget' || item.reason === 'over_total'),
   )
   if (!skipped) throw new Error('该内嵌图片已在正文中显示，无需另存')
   return attachment
@@ -1662,7 +1733,7 @@ function parseAccountInput(
   const smtp =
     raw['smtp'] === undefined || raw['smtp'] === null
       ? null
-      : endpointOf(raw['smtp'])
+      : smtpEndpointOf(raw['smtp'])
   const label = optionalString(raw['label']) || email
   const displayName = optionalString(raw['displayName'])
   const displayNameText = displayName || ''
@@ -1697,6 +1768,13 @@ function endpointOf(value: unknown): MailAccount['imap'] {
     starttls: !secure,
     login,
   }
+}
+
+/** SMTP 端点额外保留 enabled 标志；缺省 true 不写冗余字段。 */
+function smtpEndpointOf(value: unknown): NonNullable<MailAccount['smtp']> {
+  const endpoint = endpointOf(value)
+  const raw = objectOf(value)
+  return raw['enabled'] === false ? { ...endpoint, enabled: false } : endpoint
 }
 
 // ─── 联系人与草稿 ────────────────────────────────────────────────────

@@ -4,7 +4,6 @@ import type { AttachmentMeta } from '../src/shared/types'
 import {
   extractCidReferences,
   MAX_ALT_LENGTH,
-  MAX_INLINE_IMAGES,
   MAX_INLINE_IMAGE_BYTES,
   selectInlineImages,
 } from '../src/logic/mime/inline-image'
@@ -119,35 +118,41 @@ test('非 inline 附件即使有 contentId 也不参与内联', () => {
   assert.equal(result.skipped[0]?.reason, 'missing')
 })
 
-test('最多内联 20 张，其余记 over_budget', () => {
+test('不限制内嵌图片张数，只受总量预算约束', () => {
+  const count = 60
   const html = Array.from(
-    { length: MAX_INLINE_IMAGES + 3 },
+    { length: count },
     (_, index) => `<img src="cid:img-${index}">`,
   ).join('')
   const attachments = Array.from(
-    { length: MAX_INLINE_IMAGES + 3 },
+    { length: count },
     (_, index) => attachment(String(index + 2), `img-${index}`, { size: 1 }),
   )
   const result = selectInlineImages(html, attachments)
-  assert.equal(result.candidates.length, MAX_INLINE_IMAGES)
-  assert.equal(result.skipped.length, 3)
-  assert.ok(result.skipped.every((item) => item.reason === 'over_budget'))
+  assert.equal(result.candidates.length, count)
+  assert.equal(result.skipped.length, 0)
 })
 
 test('总量预算按声明大小累计', () => {
-  const attachments = [
-    attachment('2', 'a', { size: 2 * 1024 * 1024 }),
-    attachment('3', 'b', { size: 2 * 1024 * 1024 }),
-    attachment('4', 'c', { size: 2 * 1024 * 1024 }),
-  ]
+  // 单张 4MB 都在 5MB 上限内，累计到第 6 张才超过 20MB 总量。
+  const attachments = Array.from({ length: 6 }, (_, index) =>
+    attachment(String(index + 2), `img-${index}`, {
+      size: 4 * 1024 * 1024,
+    }),
+  )
   const result = selectInlineImages(
-    '<img src="cid:a"><img src="cid:b"><img src="cid:c">',
+    Array.from(
+      { length: 6 },
+      (_, index) => `<img src="cid:img-${index}">`,
+    ).join(''),
     attachments,
   )
-  assert.equal(result.candidates.length, 2)
+  assert.equal(result.candidates.length, 5)
   assert.equal(result.skipped.length, 1)
-  assert.equal(result.skipped[0]?.contentId, 'c')
-  assert.equal(result.skipped[0]?.reason, 'over_budget')
+  assert.equal(result.skipped[0]?.contentId, 'img-5')
+  // 单张 4MB 并不大，只是整封总量超了；原因要能区分开。
+  assert.equal(result.skipped[0]?.reason, 'over_total')
+  assert.equal(result.skipped[0]?.part, '7')
 })
 
 test('没有 HTML 或没有 cid 时不选择任何图片', () => {

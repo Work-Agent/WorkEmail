@@ -4,6 +4,7 @@
 // 也不持有任何本地绝对路径：文件一律以宿主/逻辑层签发的不透明 token 传递。
 
 import { pluginCall } from '../../shared/page-client'
+import type { LoadedInlineImage } from '../../shared/types'
 import type {
   BodyCacheClearResult,
   BodyCacheStats,
@@ -77,6 +78,14 @@ export const mailApi = {
     options: { markInlineCids?: boolean } = {},
   ): Promise<MailBodyView> {
     return pluginCall<MailBodyView>('mail.body', { ref, ...options })
+  },
+
+  /** 详情页首屏：正文先返回，内嵌图通过 inlineImages.load 逐张补齐。 */
+  bodyFast(
+    ref: string,
+    options: { markInlineCids?: boolean } = {},
+  ): Promise<MailBodyView> {
+    return pluginCall<MailBodyView>('mail.body.fast', { ref, ...options })
   },
 
   sync(input: { accountId?: string; folder?: string }): Promise<SyncOutcome[]> {
@@ -201,6 +210,14 @@ export const mailApi = {
       token: string
     }): Promise<{ saved: true; name: string; size: number }> {
       return pluginCall('mail.inlineImage.saveTo', input)
+    },
+
+    /** 用户点击正文占位后加载单张内嵌图；成功会写回正文缓存。 */
+    load(input: {
+      ref: string
+      contentId: string
+    }): Promise<LoadedInlineImage> {
+      return pluginCall('mail.inlineImages.load', input)
     },
   },
 

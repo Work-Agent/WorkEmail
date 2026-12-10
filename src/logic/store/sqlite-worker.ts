@@ -62,6 +62,8 @@ export type WorkerOp =
   | 'resetFolder'
   | 'removeAccount'
   | 'setBodyCache'
+  | 'listBodyCachedRefs'
+  | 'resetBodyCacheFlagsFor'
   | 'resetBodyCacheFlags'
   | 'setBodyText'
   | 'upsertAttachments'
@@ -548,6 +550,14 @@ function dispatch(message: WorkerRequest): unknown {
     case 'setBodyCache':
       return setBodyCache(
         message.payload as { ref: MailRef; cached: boolean; bytes: number },
+      )
+    case 'listBodyCachedRefs':
+      return listBodyCachedRefs(
+        message.payload as { accountId?: string; folder?: string },
+      )
+    case 'resetBodyCacheFlagsFor':
+      return resetBodyCacheFlagsFor(
+        message.payload as { refs: MailRef[] },
       )
     case 'resetBodyCacheFlags':
       return resetBodyCacheFlags(
@@ -1782,6 +1792,73 @@ function setBodyCache(input: {
       input.ref.uid,
     )
   return null
+}
+
+/** 标记为已缓存的全部有效行；用于与磁盘上的缓存文件核对。 */
+function listBodyCachedRefs(input: {
+  accountId?: string
+  folder?: string
+}): MailRef[] {
+  const conditions = ['body_cached = 1', 'deleted_at IS NULL']
+  const params: string[] = []
+  if (input.accountId) {
+    conditions.push('account_id = ?')
+    params.push(input.accountId)
+  }
+  if (input.folder) {
+    conditions.push('folder = ?')
+    params.push(input.folder)
+  }
+  const rows = database()
+    .prepare(
+      `SELECT account_id, folder, uid FROM messages
+       WHERE ${conditions.join(' AND ')}`,
+    )
+    .all(...params) as Record<string, unknown>[]
+  return rows
+    .map((row) => ({
+      accountId: String(row['account_id']),
+      folder: String(row['folder']),
+      uid: optionalNum(row['uid']) ?? 0,
+    }))
+    .filter((ref) => ref.uid > 0)
+}
+
+/** 批量把指定邮件重置为未缓存；按文件夹分批，避免 IN 参数过多。 */
+function resetBodyCacheFlagsFor(input: { refs: MailRef[] }): number {
+  const byFolder = new Map<
+    string,
+    { accountId: string; folder: string; uids: number[] }
+  >()
+  for (const ref of input.refs) {
+    const key = `${ref.accountId}\u0000${ref.folder}`
+    const group = byFolder.get(key)
+    if (group) group.uids.push(ref.uid)
+    else {
+      byFolder.set(key, {
+        accountId: ref.accountId,
+        folder: ref.folder,
+        uids: [ref.uid],
+      })
+    }
+  }
+  const conn = database()
+  let changed = 0
+  for (const group of byFolder.values()) {
+    for (let i = 0; i < group.uids.length; i += 500) {
+      const batch = group.uids.slice(i, i + 500)
+      const placeholders = batch.map(() => '?').join(',')
+      const result = conn
+        .prepare(
+          `UPDATE messages SET body_cached = 0, body_bytes = 0
+           WHERE body_cached = 1 AND account_id = ? AND folder = ?
+             AND uid IN (${placeholders})`,
+        )
+        .run(group.accountId, group.folder, ...batch)
+      changed += Number(result.changes)
+    }
+  }
+  return changed
 }
 
 /** 正文缓存清理后重置标记；不传 accountId 时覆盖全部账号。 */

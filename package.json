@@ -1,6 +1,6 @@
 {
   "name": "@workstudio/plugin-email",
-  "version": "0.2.3",
+  "version": "0.2.5",
   "description": "WorkStudio email plugin for IMAP/SMTP: sync, rich-text compose, attachments, contacts, drafts, and search.",
   "author": {
     "name": "yivin",
