@@ -217,6 +217,31 @@ export function normalizeImageType(value: string): string {
   return type
 }
 
+/** 内嵌图落盘的扩展名；仅用于生成文件名，实际类型已由 checkImage 校验。 */
+export const IMAGE_EXTENSIONS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp',
+  'image/x-ms-bmp': 'bmp',
+}
+
+/** 内嵌图文件名：去掉路径分隔符与控制字符，缺扩展名时补上。 */
+export function inlineImageName(
+  value: unknown,
+  extension: string,
+): string {
+  const text = typeof value === 'string' && value.trim() ? value.trim() : ''
+  const cleaned = text
+    .replace(/[\\/\u0000-\u001f\u007f]/g, '')
+    .slice(0, 120)
+  if (!cleaned) return `image.${extension}`
+  return /\.[A-Za-z0-9]{1,8}$/.test(cleaned)
+    ? cleaned
+    : `${cleaned}.${extension}`
+}
+
 function attributeOf(tag: string, name: string): string | undefined {
   // 属性名必须以空白开头：否则 `data-alimail-uploaded-src="true"` 会被
   // `\bsrc=` 当成 src，真正带 cid 的图片就被漏掉。

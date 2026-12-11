@@ -1,14 +1,31 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import {
+  mkdtemp,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { PluginContext } from '@work-studio/sdk'
 import type { ImapFlow } from 'imapflow'
 import type { BodyNode } from '../src/logic/mime/body-parts'
+import type { DraftRow, DraftsStore } from '../src/logic/store/local-store'
 import type { MessageRow } from '../src/logic/store/store'
 import type { CachedBody } from '../src/shared/types'
 import { MemoryStore } from './memory-store'
 import type { ImapConnection } from '../src/logic/sync/connection'
 import { MAX_INLINE_IMAGE_BYTES } from '../src/logic/mime/inline-image'
 import { EmailTransport, type MailBackend } from '../src/logic/transport'
-import { messageRef, folderRef } from '../src/logic/ref'
+import {
+  DRAFTS_REF,
+  draftRef,
+  folderRef,
+  messageRef,
+} from '../src/logic/ref'
 import {
   accountOf,
   PNG_BASE64,
@@ -51,6 +68,51 @@ class FakeClient {
       .filter((call) => Array.isArray(call.query['bodyParts']))
       .map((call) => call.query['bodyParts'] as PartQuery[])
   }
+
+  /** 附件下载：返回该 part 的完整字节流，模拟 imapflow 的 download。 */
+  async download(
+    _uid: number,
+    part: string,
+    _options?: { uid?: boolean },
+  ): Promise<{ content: Readable } | false> {
+    const value = this.parts.get(part)
+    if (!value) return false
+    return { content: Readable.from([value]) }
+  }
+}
+
+/** 工作区写入替身：fs.write 记录字节，access.find 按记录返回文件条目。 */
+function fetchContextOf(): {
+  ctx: Pick<PluginContext, 'fs' | 'access'>
+  written: Map<string, Uint8Array>
+} {
+  const written = new Map<string, Uint8Array>()
+  const ctx = {
+    fs: {
+      read: async () => {
+        throw new Error('测试不读工作区文件')
+      },
+      write: async (ref: string, bytes: Uint8Array) => {
+        written.set(ref, bytes)
+      },
+    },
+    access: {
+      find: async (directory: string, name: string) => {
+        const ref = `${directory}/${name}`
+        const bytes = written.get(ref)
+        if (!bytes) return []
+        return [
+          {
+            type: 'file',
+            name,
+            ref: `file:///workspace/${ref}`,
+            size: bytes.byteLength,
+          },
+        ]
+      },
+    },
+  } as unknown as Pick<PluginContext, 'fs' | 'access'>
+  return { ctx, written }
 }
 
 function connectionOf(client: FakeClient): ImapConnection {
@@ -66,6 +128,7 @@ function connectionOf(client: FakeClient): ImapConnection {
 function setup(
   summary: MessageRow,
   seed?: (store: MemoryStore) => Promise<void>,
+  options?: { tempDir?: string },
 ) {
   const store = new MemoryStore()
   const account = accountOf()
@@ -74,7 +137,7 @@ function setup(
   const backend: MailBackend = {
     store,
     bodyCache: store,
-    tempDir: '/tmp',
+    tempDir: options?.tempDir ?? '/tmp',
     attachmentDir: () => '',
     accounts: () => [account],
     account(accountId) {
@@ -358,7 +421,7 @@ test('正文先返回，内嵌图列入 pending 后逐张加载并写回缓存',
   assert.equal(reopened.body.inlineImages?.[0].contentId, 'pic')
 })
 
-test('资源 read 只取正文，不等待内嵌图', async () => {
+test('资源 read 返回本页正文与内嵌图', async () => {
   const summary = summaryOf({
     uid: 21,
     bodyParts: [
@@ -384,15 +447,177 @@ test('资源 read 只取正文，不等待内嵌图', async () => {
   client.parts.set('3', Buffer.from(PNG_BASE64))
 
   const items = await transport.read(messageRef('acc-1', 'INBOX', 21))
-  // Item 只有纯文本与元数据，不依赖 HTML 或内嵌图。
+  // 正文用短占位标出图片位置，图片紧随其后作为独立条目。
   assert.equal(items[0]?.type, 'email')
-  assert.equal(items[0]?.text, '正文')
-  // 首屏路径：图片留作 pending，避免占住 IMAP 队列拖慢详情页。
-  assert.ok(
-    !client.partQueries().flat().some((item) => item.key === '3'),
-  )
+  assert.equal(items[0]?.text, '正文\n\n[[图片 1]]')
+  assert.equal(items[0]?.nextOffset, undefined)
+  assert.deepEqual(items[0]?.images, [
+    {
+      index: 1,
+      contentType: 'image/png',
+      size: PNG_BYTES.byteLength,
+      status: 'attached',
+    },
+  ])
+  const image = items[1]
+  assert.equal(image?.type, 'image')
+  assert.equal(image?.title, '图片 1')
+  const block = image?.['image'] as { data: string; mimeType: string }
+  assert.equal(block.mimeType, 'image/png')
+  assert.ok(Buffer.from(block.data, 'base64').equals(PNG_BYTES))
+  // 图片按需加载并写回正文缓存，详情页随后打开可直接复用。
+  assert.ok(client.partQueries().flat().some((item) => item.key === '3'))
   const cached = await store.readBody('acc-1', 'INBOX', 21, 100)
-  assert.equal(cached?.inlineImagesPending?.[0].contentId, 'pic')
+  assert.equal(cached?.inlineImages?.[0]?.contentId, 'pic')
+})
+
+test('资源 read 按 offset 分页纯文本正文', async () => {
+  const body = 'x'.repeat(9000)
+  const summary = summaryOf({
+    uid: 30,
+    bodyParts: [
+      { part: '1', type: 'text/plain', charset: 'utf-8', encoding: '7bit', size: body.length },
+    ],
+    singlePart: true,
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from(body))
+
+  const ref = messageRef('acc-1', 'INBOX', 30)
+  const first = await transport.read(ref)
+  assert.equal(first.length, 1)
+  assert.equal(String(first[0]?.text).length, 4000)
+  assert.equal(first[0]?.textOffset, 0)
+  assert.equal(first[0]?.textTotal, 9000)
+  assert.equal(first[0]?.nextOffset, 4000)
+
+  const second = await transport.read(ref, {
+    offset: Number(first[0]?.nextOffset),
+  })
+  assert.equal(second[0]?.textOffset, 4000)
+  assert.equal(String(second[0]?.text).length, 4000)
+  assert.equal(second[0]?.nextOffset, 8000)
+
+  const third = await transport.read(ref, {
+    offset: Number(second[0]?.nextOffset),
+  })
+  assert.equal(String(third[0]?.text).length, 1000)
+  assert.equal(third[0]?.nextOffset, undefined)
+
+  // 越界 offset 返回末尾空页，不重复输出。
+  const end = await transport.read(ref, { offset: 99999 })
+  assert.equal(end[0]?.text, '')
+  assert.equal(end[0]?.textOffset, 9000)
+  assert.equal(end[0]?.note, '已到正文末尾')
+})
+
+test('资源 read 每页最多 6 张内嵌图，offset 接续下一页', async () => {
+  const parts: Array<{
+    part: string
+    filename: string
+    contentType: string
+    size: number
+    encoding: string
+    disposition: 'inline'
+    contentId: string
+    isInline: true
+  }> = []
+  let html = '<p>看图</p>'
+  for (let index = 1; index <= 7; index += 1) {
+    parts.push({
+      part: String(index + 2),
+      filename: `pic-${index}.png`,
+      contentType: 'image/png',
+      size: PNG_BYTES.byteLength,
+      encoding: 'base64',
+      disposition: 'inline',
+      contentId: `pic-${index}`,
+      isInline: true,
+    })
+    html += `<p>第 ${index} 张</p><img src="cid:pic-${index}">`
+  }
+  const summary = summaryOf({
+    uid: 31,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: html.length },
+    ],
+    attachments: parts,
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from(html))
+  for (const item of parts) client.parts.set(item.part, Buffer.from(PNG_BASE64))
+
+  const ref = messageRef('acc-1', 'INBOX', 31)
+  const first = await transport.read(ref)
+  assert.equal(first[0]?.type, 'email')
+  const firstImages = first.slice(1)
+  assert.equal(firstImages.length, 6)
+  assert.deepEqual(
+    firstImages.map((item) => item.title),
+    ['图片 1', '图片 2', '图片 3', '图片 4', '图片 5', '图片 6'],
+  )
+  const nextOffset = Number(first[0]?.nextOffset)
+  assert.ok(Number.isFinite(nextOffset))
+  const firstText = String(first[0]?.text)
+  // 第 7 张占位不在本页，且页面不会切出半个占位。
+  assert.ok(!firstText.includes('[[图片 7]]'))
+  assert.ok(!/\[\[图片\s*\d*$/.test(firstText))
+
+  const second = await transport.read(ref, { offset: nextOffset })
+  assert.equal(second[0]?.textOffset, nextOffset)
+  const secondImages = second.slice(1)
+  assert.equal(secondImages.length, 1)
+  assert.equal(secondImages[0]?.title, '图片 7')
+  assert.equal(second[0]?.nextOffset, undefined)
+
+  // 第二页只补下载第 7 张，前 6 张直接复用缓存。
+  const requested = client.partQueries().flat().map((item) => item.key)
+  assert.equal(requested.filter((key) => key === '9').length, 1)
+  assert.equal(requested.filter((key) => key === '3').length, 1)
+  const cached = await store.readBody('acc-1', 'INBOX', 31, 100)
+  assert.equal(cached?.inlineImages?.length, 7)
+})
+
+test('资源 read 对超大内嵌图只留占位并说明原因', async () => {
+  const summary = summaryOf({
+    uid: 32,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '9',
+        filename: 'big.png',
+        contentType: 'image/png',
+        size: MAX_INLINE_IMAGE_BYTES + 1,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'big',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from('<p>正文</p><img src="cid:big">'))
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 32))
+  assert.equal(items.length, 1)
+  assert.match(String(items[0]?.text), /\[\[图片 1\]\]/)
+  assert.deepEqual(items[0]?.images, [
+    {
+      index: 1,
+      contentType: 'image/png',
+      size: MAX_INLINE_IMAGE_BYTES + 1,
+      status: 'unavailable',
+      reason: '图片超过 5 MB，未发送',
+    },
+  ])
+  assert.ok(!client.partQueries().flat().some((item) => item.key === '9'))
 })
 
 test('完整读取遇到只拉了部分图片的缓存时会补齐并清空 pending', async () => {
@@ -965,4 +1190,416 @@ test('ls/read 按日期倒序返回文件夹邮件；适配器没有写入入口
   )
   // ResourceAdapter 只读：没有写回入口。
   assert.equal('write' in transport, false)
+})
+
+test('资源 read：未保存的普通附件计入 pendingAttachments', async () => {
+  const summary = summaryOf({
+    uid: 41,
+    hasAttachment: true,
+    bodyParts: [
+      { part: '1', type: 'text/plain', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: '报告.pdf',
+        contentType: 'application/pdf',
+        size: 10,
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+      {
+        part: '4',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('1', Buffer.from('正文'))
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 41))
+  const attachments = items[0]?.attachments as Array<Record<string, unknown>>
+  assert.equal(attachments.length, 2)
+  // 内嵌图随正文返回，不要求模型再下载；只有普通附件计入待处理数。
+  assert.equal(items[0]?.pendingAttachments, 1)
+})
+
+test('附件下载：插件临时目录不存在时自动创建，不再报 ENOENT', async () => {
+  const summary = summaryOf({
+    uid: 1,
+    hasAttachment: true,
+    attachments: [
+      {
+        part: '3',
+        filename: '报告.xlsx',
+        contentType: 'application/octet-stream',
+        size: Buffer.byteLength('附件内容'),
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  // 模拟 Mac 上的干净环境：plugins/tmp/email 整条父链都不存在。
+  const root = await mkdtemp(join(tmpdir(), 'email-temp-'))
+  const tempDir = join(root, 'plugins', 'tmp', 'email')
+  try {
+    const { client, transport, seedTask } = setup(summary, undefined, {
+      tempDir,
+    })
+    await seedTask
+    client.parts.set('3', Buffer.from('附件内容'))
+
+    const { ctx, written } = fetchContextOf()
+
+    const result = await transport.fetchAttachments(
+      messageRef('acc-1', 'INBOX', 1),
+      '3',
+      ctx,
+    )
+
+    assert.equal(result.attachments.length, 1)
+    assert.equal(result.attachments[0]?.error, undefined)
+    assert.equal(
+      result.attachments[0]?.ref,
+      'file:///workspace/emailAttachment/报告.xlsx',
+    )
+    assert.deepEqual([...written.keys()], ['emailAttachment/报告.xlsx'])
+    // 临时目录已创建，且下载用的 .part 文件已清理。
+    assert.ok((await stat(tempDir)).isDirectory())
+    assert.deepEqual(await readdir(tempDir), [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('附件下载：指定 part 时内嵌图走正文链路并写入工作区', async () => {
+  const summary = summaryOf({
+    uid: 6,
+    hasAttachment: true,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'logo.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'logo',
+        isInline: true,
+      },
+    ],
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('1', Buffer.from('<img src="cid:logo">'))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+
+  const { ctx, written } = fetchContextOf()
+  const result = await transport.fetchAttachments(
+    messageRef('acc-1', 'INBOX', 6),
+    '3',
+    ctx,
+  )
+
+  assert.equal(result.attachments.length, 1)
+  assert.equal(result.attachments[0]?.error, undefined)
+  assert.equal(result.attachments[0]?.name, 'logo.png')
+  assert.equal(
+    result.attachments[0]?.ref,
+    'file:///workspace/emailAttachment/logo.png',
+  )
+  const saved = written.get('emailAttachment/logo.png')
+  assert.ok(saved)
+  assert.deepEqual(Buffer.from(saved), PNG_BYTES)
+})
+
+test('附件下载：不传 part 时只处理普通附件，内嵌图保持随正文返回', async () => {
+  const summary = summaryOf({
+    uid: 7,
+    hasAttachment: true,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: 4 },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'logo.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'logo',
+        isInline: true,
+      },
+      {
+        part: '4',
+        filename: '报告.xlsx',
+        contentType: 'application/octet-stream',
+        size: Buffer.byteLength('附件内容'),
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('4', Buffer.from('附件内容'))
+
+  const { ctx, written } = fetchContextOf()
+  const result = await transport.fetchAttachments(
+    messageRef('acc-1', 'INBOX', 7),
+    undefined,
+    ctx,
+  )
+
+  assert.deepEqual(
+    result.attachments.map((item) => item.part),
+    ['4'],
+  )
+  assert.deepEqual([...written.keys()], ['emailAttachment/报告.xlsx'])
+  // 内嵌图没有发起 part 请求。
+  assert.ok(
+    !client.partQueries().flat().some((query) => query.key === '3'),
+  )
+})
+
+// ─── 本地草稿资源 ───────────────────────────────────────────────────
+
+function draftOf(overrides: Partial<DraftRow> = {}): DraftRow {
+  return {
+    id: 'draft-1',
+    accountId: 'acc-1',
+    references: [],
+    to: [{ addr: 'to@example.com' }],
+    cc: [],
+    bcc: [],
+    subject: '草稿标题',
+    bodyText: '纯文本正文',
+    attachments: [],
+    updatedAt: 1000,
+    ...overrides,
+  }
+}
+
+/** 内存草稿库；transport 只读草稿，删除走页面 API，这里不模拟写入。 */
+function draftStoreOf(rows: DraftRow[]): DraftsStore {
+  const byId = new Map(rows.map((row) => [row.id, row]))
+  return {
+    saveDraft: async () => {
+      throw new Error('not used')
+    },
+    listDrafts: async (accountId) =>
+      [...byId.values()].filter(
+        (row) => accountId === null || row.accountId === accountId,
+      ),
+    getDraft: async (id) => byId.get(id) ?? null,
+    removeDraft: async (id) => {
+      byId.delete(id)
+    },
+  }
+}
+
+function draftTransportOf(drafts: DraftsStore): EmailTransport {
+  const store = new MemoryStore()
+  const account = accountOf()
+  return new EmailTransport({
+    store,
+    drafts,
+    bodyCache: store,
+    tempDir: '/tmp',
+    attachmentDir: () => '',
+    accounts: () => [account],
+    account: (id) => (id === account.id ? account : null),
+    connection: async () => null,
+    log: () => undefined,
+  })
+}
+
+test('本地草稿：email:// 根目录与 drafts 目录可发现、可列出', async () => {
+  const transport = draftTransportOf(
+    draftStoreOf([
+      draftOf({ id: 'd1', subject: '较早', updatedAt: 1000 }),
+      draftOf({ id: 'd2', subject: '较新', updatedAt: 3000 }),
+    ]),
+  )
+
+  const root = await transport.ls('email://')
+  assert.deepEqual(
+    root.map((entry) => entry.name),
+    ['工作邮箱', '本地草稿'],
+  )
+  assert.equal(root[1]?.ref, DRAFTS_REF)
+
+  const entries = await transport.ls(DRAFTS_REF)
+  assert.deepEqual(
+    entries.map((entry) => entry.name),
+    ['较新', '较早'],
+  )
+  assert.deepEqual(
+    entries.map((entry) => entry.ref),
+    [draftRef('d2'), draftRef('d1')],
+  )
+
+  const items = await transport.read(DRAFTS_REF)
+  assert.deepEqual(
+    items.map((item) => item.title),
+    ['较新', '较早'],
+  )
+  assert.equal(items[0]?.type, 'draft')
+  assert.equal(items[0]?.account, '工作邮箱')
+
+  // 根资源的 read 也提供草稿目录入口。
+  const rootItems = await transport.read('email://')
+  assert.ok(rootItems.some((item) => item.ref === DRAFTS_REF))
+})
+
+test('本地草稿：read 返回正文、内嵌图与附件引用', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'email-draft-'))
+  try {
+    const attachment = join(dir, '报告.txt')
+    await writeFile(attachment, '附件内容')
+    const html =
+      '<p>你好</p>' +
+      `<p><img src="data:image/png;base64,${PNG_BASE64}" alt="logo"></p>` +
+      '<p><img src="data:image/svg+xml;base64,PHN2Zz4="></p>'
+    const transport = draftTransportOf(
+      draftStoreOf([
+        draftOf({
+          id: 'd1',
+          subject: '带图草稿',
+          bodyText: '不应使用',
+          bodyHtml: html,
+          attachments: [{ path: attachment, name: '报告.txt', size: 12 }],
+          bcc: [{ addr: 'bcc@example.com' }],
+        }),
+      ]),
+    )
+
+    const items = await transport.read(draftRef('d1'))
+    const draft = items[0]!
+    assert.equal(draft.type, 'draft')
+    assert.equal(draft.title, '带图草稿')
+    assert.deepEqual(draft.to, ['to@example.com'])
+    assert.deepEqual(draft.bcc, ['bcc@example.com'])
+    // 有 HTML 时以 HTML 为准，正文转成纯文本。
+    assert.match(String(draft.text), /你好/)
+    assert.ok(!String(draft.text).includes('不应使用'))
+    assert.match(String(draft.note), /内嵌图片/)
+
+    const attachments = draft.attachments as Array<Record<string, unknown>>
+    assert.equal(attachments[0]?.name, '报告.txt')
+    assert.match(String(attachments[0]?.ref), /^file:\/\//)
+
+    // PNG 通过真实字节校验；SVG 即使声明为 image 也按不可用返回。
+    const images = draft.images as Array<Record<string, unknown>>
+    assert.equal(images.length, 2)
+    assert.equal(images[0]?.status, 'attached')
+    assert.equal(images[1]?.status, 'unavailable')
+    const imageItems = items.filter((item) => item.type === 'image')
+    assert.equal(imageItems.length, 1)
+    assert.equal(
+      (imageItems[0]?.image as { mimeType: string }).mimeType,
+      'image/png',
+    )
+
+    // 不暴露 HTML；附件只给 file:// 引用，不带原始磁盘路径字段。
+    assert.equal(draft.html, undefined)
+    assert.equal(draft.bodyHtml, undefined)
+    assert.ok(!('path' in attachments[0]!))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('本地草稿：正文按页返回，可用 offset 继续', async () => {
+  const transport = draftTransportOf(
+    draftStoreOf([
+      draftOf({ id: 'long', bodyText: '字'.repeat(10), bodyHtml: undefined }),
+    ]),
+  )
+  const first = await transport.read(draftRef('long'), { limit: 4 })
+  assert.equal(first[0]?.text, '字字字字')
+  assert.equal(first[0]?.nextOffset, 4)
+
+  const second = await transport.read(draftRef('long'), {
+    limit: 4,
+    offset: first[0]?.nextOffset as number,
+  })
+  assert.equal(second[0]?.text, '字字字字')
+  assert.equal(second[0]?.textOffset, 4)
+})
+
+test('本地草稿：缺失草稿、无效引用与搜索都明确报错', async () => {
+  const transport = draftTransportOf(
+    draftStoreOf([draftOf({ id: 'd1' })]),
+  )
+  await assert.rejects(
+    transport.read(draftRef('missing')),
+    /本地草稿不存在/,
+  )
+  await assert.rejects(
+    transport.read('email://drafts/a/b'),
+    /无效的本地草稿引用/,
+  )
+  await assert.rejects(
+    transport.grep(DRAFTS_REF, '你好'),
+    /本地草稿不支持搜索/,
+  )
+})
+
+test('本地草稿：后端没有草稿库时不出现草稿目录', async () => {
+  const store = new MemoryStore()
+  const account = accountOf()
+  const transport = new EmailTransport({
+    store,
+    bodyCache: store,
+    tempDir: '/tmp',
+    attachmentDir: () => '',
+    accounts: () => [account],
+    account: (id) => (id === account.id ? account : null),
+    connection: async () => null,
+    log: () => undefined,
+  })
+
+  const root = await transport.ls('email://')
+  assert.deepEqual(
+    root.map((entry) => entry.name),
+    ['工作邮箱'],
+  )
+  await assert.rejects(transport.ls(DRAFTS_REF), /本地草稿不可用/)
+})
+
+test('本地草稿：单次最多返回 6 张内嵌图，多余的标记为不可用', async () => {
+  const image = `<img src="data:image/png;base64,${PNG_BASE64}">`
+  const transport = draftTransportOf(
+    draftStoreOf([
+      draftOf({
+        id: 'many',
+        bodyText: undefined,
+        bodyHtml: `<p>图</p>${image.repeat(8)}`,
+      }),
+    ]),
+  )
+  const items = await transport.read(draftRef('many'))
+  const images = items[0]?.images as Array<Record<string, unknown>>
+  assert.equal(images.length, 8)
+  assert.equal(
+    images.filter((item) => item.status === 'attached').length,
+    6,
+  )
+  assert.match(String(images[6]?.reason), /6 张图片上限/)
+  assert.equal(items.filter((item) => item.type === 'image').length, 6)
 })

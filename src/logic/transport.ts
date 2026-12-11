@@ -17,6 +17,7 @@ import {
   rename,
   stat,
   unlink,
+  writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -51,13 +52,16 @@ import type {
 } from '../shared/types'
 import { DEFAULT_ATTACHMENT_DIR } from '../shared/types'
 import { textOfHtml } from './body-view'
+import { ensureDirectory } from './files'
 import { decodePart, decodePartBytes } from './mime/body-decode'
 import {
   normalizeBodyStructure,
   type NormalizedBody,
 } from './mime/body-parts'
 import {
+  IMAGE_EXTENSIONS,
   inlineCandidateOf,
+  inlineImageName,
   MAX_INLINE_IMAGE_BYTES,
   MAX_INLINE_TOTAL_BYTES,
   normalizeContentId,
@@ -68,8 +72,28 @@ import {
 } from './mime/inline-image'
 import { checkImage } from './mime/image-check'
 import { sanitizeEmailHtml } from './mime/sanitize'
-import { folderRef, messageRef, parseEmailRef } from './ref'
+import {
+  buildReadText,
+  MAX_READ_IMAGES,
+  pageOf,
+  type ReadImage,
+  type ReadPage,
+} from './read-page'
+import {
+  DRAFTS_REF,
+  draftRef,
+  folderRef,
+  isDraftsRef,
+  messageRef,
+  parseDraftsRef,
+  parseEmailRef,
+} from './ref'
 import type { BodyCacheLike } from './store/body-cache'
+import type {
+  DraftAttachment,
+  DraftRow,
+  DraftsStore,
+} from './store/local-store'
 import type {
   AttachmentRow,
   MailQuery,
@@ -110,6 +134,8 @@ const MAX_ATTACHMENT_NAME_BYTES = 180
 
 export interface MailBackend {
   readonly store: MailStore
+  /** 本地草稿；未提供时 email://drafts 不可用（测试替身可省略）。 */
+  readonly drafts?: DraftsStore
   /** 正文缓存文件；DB 只记录标记与字节数。 */
   readonly bodyCache: BodyCacheLike
   /** 插件临时目录；默认工作区落点先写这里再交给 ctx.fs。 */
@@ -175,6 +201,9 @@ export class EmailTransport implements ResourceAdapter {
       summary:
         '只读。结构：账号 → 文件夹 → 邮件。账号 id 是内部 UUID，' +
         '必须先 ls(email://) 获取；文件夹 ref 由 ls(email://<account>) 获取；' +
+        '本地草稿是独立的 email://drafts 目录（全部账号汇总，不带账号层级），' +
+        'ls 列出草稿，read email://drafts/<id> 返回正文纯文本、内嵌图与附件引用；' +
+        '删除本地草稿用 email.drafts.delete，不用 mail.delete；' +
         'grep 范围由 ref 决定：根=全部账号，账号=单账号，文件夹=单文件夹；' +
         'read 单封返回纯文本、附件元数据与可读附件的 file:// 引用。' +
         '带 ref 的附件可直接 read；不带 ref 的附件先调用 ' +
@@ -188,6 +217,8 @@ export class EmailTransport implements ResourceAdapter {
         'ls email://<account>',
         'read email://<account>/INBOX/<uid>',
         'grep email://<account>/INBOX <query>',
+        'ls email://drafts',
+        'read email://drafts/<draftId>',
       ],
     }
   }
@@ -195,11 +226,35 @@ export class EmailTransport implements ResourceAdapter {
   /** 结构：email:// → 账号，email://<account> → 文件夹，…/<folder> → 邮件。 */
   async ls(ref: string, options?: ListOptions): Promise<Entry[]> {
     if (isRootRef(ref)) {
-      return this.backend.accounts().map((account) => ({
-        name: account.label || account.email,
-        type: 'dir' as const,
-        ref: accountRef(account.id),
-      }))
+      return [
+        ...this.backend.accounts().map((account) => ({
+          name: account.label || account.email,
+          type: 'dir' as const,
+          ref: accountRef(account.id),
+        })),
+        // 本地草稿与账号并列；草稿箱本身没有账号层级。
+        ...(this.backend.drafts
+          ? [{ name: '本地草稿', type: 'dir' as const, ref: DRAFTS_REF }]
+          : []),
+      ]
+    }
+    const drafts = this.draftTargetOf(ref)
+    if (drafts) {
+      // 单条草稿没有下级；根目录列出全部账号的草稿。
+      if (drafts.id !== null) return []
+      const rows = await this.draftsOf().listDrafts(null)
+      return rows
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(
+          0,
+          Math.min(options?.limit ?? MAX_SEARCH_ITEMS, MAX_SEARCH_ITEMS),
+        )
+        .map((row) => ({
+          name: row.subject || '(无主题)',
+          type: 'file' as const,
+          modifiedAt: row.updatedAt,
+          ref: draftRef(row.id),
+        }))
     }
     const accountId = parseAccountRef(ref)
     if (accountId) {
@@ -228,17 +283,41 @@ export class EmailTransport implements ResourceAdapter {
   }
 
   /**
-   * 单封：纯文本 + 附件元数据；已保存且仍可读的附件带绝对 file:// 引用。
-   * HTML、附件字节与数据库路径仍留在逻辑层。
+   * 单封：本页正文 + 内嵌图 + 附件元数据；已保存且仍可读的附件带绝对
+   * file:// 引用。HTML、附件字节与数据库路径仍留在逻辑层。
    */
   async read(ref: string, options?: ReadOptions): Promise<Item[]> {
     if (isRootRef(ref)) {
-      return this.backend.accounts().map((account) => ({
-        locator: accountRef(account.id),
-        ref: accountRef(account.id),
-        type: 'account',
-        title: account.label || account.email,
-      }))
+      return [
+        ...this.backend.accounts().map((account) => ({
+          locator: accountRef(account.id),
+          ref: accountRef(account.id),
+          type: 'account',
+          title: account.label || account.email,
+        })),
+        ...(this.backend.drafts
+          ? [
+              {
+                locator: DRAFTS_REF,
+                ref: DRAFTS_REF,
+                type: 'drafts',
+                title: '本地草稿（全部账号）',
+              },
+            ]
+          : []),
+      ]
+    }
+    const drafts = this.draftTargetOf(ref)
+    if (drafts) {
+      if (drafts.id !== null) return this.readDraft(drafts.id, options)
+      const rows = await this.draftsOf().listDrafts(null)
+      return rows
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(
+          0,
+          Math.min(options?.limit ?? MAX_SEARCH_ITEMS, MAX_SEARCH_ITEMS),
+        )
+        .map((row) => this.draftItem(row))
     }
     const accountId = parseAccountRef(ref)
     if (accountId) {
@@ -268,16 +347,34 @@ export class EmailTransport implements ResourceAdapter {
         )
         .map((row) => summaryItem(row))
     }
-    // 资源 Item 只含正文纯文本、附件元数据与头信息，不含 HTML 或内嵌图
-    // data URL；走首屏路径，避免宿主打开邮件时先完整下载全部内嵌图，
-    // 把唯一的 IMAP 串行队列占住，拖慢详情页正文。
+    // 资源 Item 只含正文文本、附件元数据与头信息，不含 HTML 或数据库
+    // 路径。正文按阅读流分页：offset 是正文字符位移，内嵌图随其在正文
+    // 中的位置进入本页，字节以宿主支持的 image 字段随结果返回。
+    // 正文仍走首屏路径，本页未缓存的图片才逐张加载，不替详情页预取。
     const payload = await this.payloadFastOf(ref)
     const rows = await this.backend.store.listAttachments({
       accountId: payload.accountId,
       folder: payload.folder,
       uid: payload.uid,
     })
-    return [messageItem(payload, await readableAttachmentRefs(rows))]
+    const reading = buildReadText(payload.body, payload.attachments)
+    const page = pageOf(reading, {
+      offset: options?.offset,
+      limit: options?.limit,
+    })
+    const images = await this.loadReadImages(ref, payload, page.images)
+    return [
+      readMessageItem(
+        payload,
+        await readableAttachmentRefs(rows),
+        page,
+        images,
+      ),
+      ...images.flatMap((image) => {
+        const item = readImageItem(ref, image)
+        return item ? [item] : []
+      }),
+    ]
   }
 
   async grep(ref: string, query: string): Promise<Item[]> {
@@ -325,7 +422,7 @@ export class EmailTransport implements ResourceAdapter {
    * 详情页首屏使用的轻量 payload：正文一到就返回，内嵌图片列入
    * inlineImagesPending 由页面逐张加载。无缓存时才发正文 FETCH；
    * 缓存命中（包括上次没加载完的中间态）直接返回。
-   * 资源读取仍走 payloadOf，保证拿到完整内嵌图。
+   * 资源 read 也走这条路径，由阅读流按页逐张加载本页需要的图片。
    */
   async payloadFastOf(ref: string): Promise<EmailBodyPayload> {
     const parsed = this.parseRef(ref)
@@ -397,6 +494,59 @@ export class EmailTransport implements ResourceAdapter {
       flags: [...summary.flags],
       attachments: summary.attachments,
     }
+  }
+
+  /**
+   * 本页内嵌图：缓存里已有的直接复用，其余逐张走 loadInlineImage
+   * （与详情页点击占位共享 inflight）。单张失败只标记该图，不打断整封。
+   */
+  private async loadReadImages(
+    ref: string,
+    payload: EmailBodyPayload,
+    images: ReadImage[],
+  ): Promise<ReadImageResult[]> {
+    const cached = new Map(
+      (payload.body.inlineImages ?? []).map((item) => [
+        item.contentId.toLowerCase(),
+        item,
+      ]),
+    )
+    const results = new Map<number, ReadImageResult>()
+    await Promise.all(
+      images.map(async (image) => {
+        if (!image.loadable) {
+          results.set(image.index, { ...image })
+          return
+        }
+        const local = cached.get(image.contentId.toLowerCase())
+        if (local) {
+          results.set(image.index, {
+            ...image,
+            contentType: local.contentType,
+            size: local.size,
+            dataUrl: local.dataUrl,
+            mimeType: local.contentType,
+          })
+          return
+        }
+        try {
+          const loaded = await this.loadInlineImage(ref, image.contentId)
+          results.set(image.index, {
+            ...image,
+            contentType: loaded.contentType,
+            size: loaded.size,
+            dataUrl: loaded.dataUrl,
+            mimeType: loaded.contentType,
+          })
+        } catch (error) {
+          results.set(image.index, {
+            ...image,
+            reason: `图片加载失败：${describeError(error)}`,
+          })
+        }
+      }),
+    )
+    return images.map((image) => results.get(image.index) ?? { ...image })
   }
 
   /**
@@ -569,6 +719,9 @@ export class EmailTransport implements ResourceAdapter {
    *
    * 落点优先级：原 saved_path（文件缺失但目录可用）→ 设置目录 → 默认目录。
    * 目标目录写入失败直接报错，不静默改写到其他目录。
+   *
+   * 不传 part 时只处理普通附件；显式指定 part 时也允许下载内嵌图——
+   * 内嵌图走正文缓存/按需加载，不走 IMAP part。
    */
   async fetchAttachments(
     ref: string,
@@ -597,13 +750,11 @@ export class EmailTransport implements ResourceAdapter {
       }
       const target = attachments.find((item) => item.part === part)
       if (!target) throw new Error('附件不存在')
-      if (target.isInline) {
-        throw new Error('内嵌图片已随正文显示，不能作为附件下载')
-      }
     }
 
-    const candidates = attachments.filter(
-      (item) => !item.isInline && (part === undefined || item.part === part),
+    // 不传 part 时保持原有行为，只处理普通附件；显式指定 part 时允许内嵌图。
+    const candidates = attachments.filter((item) =>
+      part === undefined ? !item.isInline : item.part === part,
     )
     if (candidates.length === 0) return { attachments: [] }
     if (part === undefined && candidates.length > MAX_FETCH_ATTACHMENTS) {
@@ -647,13 +798,21 @@ export class EmailTransport implements ResourceAdapter {
       }
       totalBytes += attachment.size
       try {
-        const file = await this.fetchOneAttachment(
-          summary,
-          attachment,
-          saved.get(attachment.part),
-          ctx,
+        results.push(
+          attachment.isInline
+            ? await this.fetchInlineAttachment(summary, attachment, ctx)
+            : fetchedItem(
+                attachment,
+                (
+                  await this.fetchOneAttachment(
+                    summary,
+                    attachment,
+                    saved.get(attachment.part),
+                    ctx,
+                  )
+                ).ref,
+              ),
         )
-        results.push(fetchedItem(attachment, file.ref))
       } catch (error) {
         this.backend.log(
           `附件「${attachment.filename || attachment.part}」下载失败：${describeError(error)}`,
@@ -687,6 +846,44 @@ export class EmailTransport implements ResourceAdapter {
     ).finally(() => this.attachmentInflight.delete(key))
     this.attachmentInflight.set(key, task)
     return task
+  }
+
+  /**
+   * 内嵌图按 part 下载：字节来自正文缓存或按需加载，落点与普通附件一致。
+   * 文件名优先取附件原始名，缺失时用占位名并补扩展名。
+   */
+  private async fetchInlineAttachment(
+    summary: MessageRow,
+    attachment: AttachmentMeta,
+    ctx: FetchContext,
+  ): Promise<FetchedAttachment> {
+    if (!attachment.contentId) {
+      throw new Error('服务器未提供图片标识')
+    }
+    const ref = messageRef(summary.accountId, summary.folder, summary.uid)
+    const loaded = await this.loadInlineImage(ref, attachment.contentId)
+    const block = imageBlockOf(loaded.dataUrl)
+    if (!block) throw new Error('图片数据格式不支持')
+    const bytes = Buffer.from(block.data, 'base64')
+    if (bytes.byteLength !== loaded.size) {
+      throw new Error('图片数据不完整')
+    }
+    const extension = IMAGE_EXTENSIONS[loaded.contentType] ?? 'bin'
+    const named: AttachmentMeta = {
+      ...attachment,
+      filename: inlineImageName(attachment.filename, extension),
+    }
+    const configured = this.configuredAttachmentDir()
+    const file = configured
+      ? await this.writeBytesToDirectory(bytes, named, summary.uid, configured)
+      : await this.writeBytesToWorkspace(bytes, named, summary.uid, ctx)
+    return {
+      name: named.filename,
+      part: attachment.part,
+      size: bytes.byteLength,
+      contentType: loaded.contentType,
+      ref: file.ref,
+    }
   }
 
   private async downloadAttachment(
@@ -812,6 +1009,8 @@ export class EmailTransport implements ResourceAdapter {
     attachment: AttachmentMeta,
     ctx: FetchContext,
   ): Promise<FetchedFile> {
+    // 启动时已建好临时目录；这里再确保一次，防运行期被外部清理。
+    await ensureDirectory(this.backend.tempDir)
     const temporary = join(
       this.backend.tempDir,
       `attachment-${randomUUID()}.part`,
@@ -820,32 +1019,83 @@ export class EmailTransport implements ResourceAdapter {
       const bytes = await this.downloadTo(summary, attachment, temporary)
       const data = await readFile(temporary)
       if (data.byteLength !== bytes) throw new Error('附件临时文件不完整')
-
-      for (const candidate of attachmentNameCandidates(
+      return await this.writeBytesToWorkspace(
+        data,
         attachment,
         summary.uid,
-      )) {
-        const found = await findWorkspaceFile(ctx, candidate)
-        if (found) {
-          if (found.size === data.byteLength) {
-            return {
-              path: fileURLToPath(found.ref),
-              ref: found.ref,
-            }
+        ctx,
+      )
+    } finally {
+      await unlink(temporary).catch(() => undefined)
+    }
+  }
+
+  /** 已有字节写当前工作区 emailAttachment：候选名避让并校验写入大小。 */
+  private async writeBytesToWorkspace(
+    data: Uint8Array,
+    attachment: AttachmentMeta,
+    uid: number,
+    ctx: FetchContext,
+  ): Promise<FetchedFile> {
+    for (const candidate of attachmentNameCandidates(attachment, uid)) {
+      const found = await findWorkspaceFile(ctx, candidate)
+      if (found) {
+        if (found.size === data.byteLength) {
+          return {
+            path: fileURLToPath(found.ref),
+            ref: found.ref,
           }
-          // 同名但大小不同：可能是上次中断留下的残文件，换候选名。
+        }
+        // 同名但大小不同：可能是上次中断留下的残文件，换候选名。
+        continue
+      }
+      await ctx.fs.write(`${DEFAULT_ATTACHMENT_DIR}/${candidate}`, data)
+      const written = await findWorkspaceFile(ctx, candidate)
+      if (!written) throw new Error('附件写入工作区后未找到')
+      if (written.size !== data.byteLength) {
+        throw new Error('附件写入工作区后大小不完整')
+      }
+      return {
+        path: fileURLToPath(written.ref),
+        ref: written.ref,
+      }
+    }
+    throw new Error('同名文件已存在，未覆盖')
+  }
+
+  /** 已有字节写用户设置的下载目录：候选名避让，临时文件 rename 避免半截。 */
+  private async writeBytesToDirectory(
+    data: Uint8Array,
+    attachment: AttachmentMeta,
+    uid: number,
+    directory: string,
+  ): Promise<FetchedFile> {
+    await mkdir(directory, { recursive: true, mode: 0o700 })
+    const temporary = join(
+      directory,
+      `.part-${randomBytes(6).toString('hex')}`,
+    )
+    try {
+      await writeFile(temporary, data, { flag: 'wx', mode: 0o600 })
+      for (const candidate of attachmentNameCandidates(attachment, uid)) {
+        const target = join(directory, candidate)
+        const existing = await stat(target).catch(() => null)
+        if (existing) {
+          if (existing.isFile() && existing.size === data.byteLength) {
+            return { path: target, ref: pathToFileURL(target).href }
+          }
           continue
         }
-        await ctx.fs.write(`${DEFAULT_ATTACHMENT_DIR}/${candidate}`, data)
-        const written = await findWorkspaceFile(ctx, candidate)
-        if (!written) throw new Error('附件写入工作区后未找到')
-        if (written.size !== data.byteLength) {
-          throw new Error('附件写入工作区后大小不完整')
+        // rename 会覆盖；落点最终确认一次，避免和用户刚放下的文件撞名。
+        const appeared = await stat(target).catch(() => null)
+        if (appeared) {
+          if (appeared.isFile() && appeared.size === data.byteLength) {
+            return { path: target, ref: pathToFileURL(target).href }
+          }
+          continue
         }
-        return {
-          path: fileURLToPath(written.ref),
-          ref: written.ref,
-        }
+        await rename(temporary, target)
+        return { path: target, ref: pathToFileURL(target).href }
       }
       throw new Error('同名文件已存在，未覆盖')
     } finally {
@@ -962,6 +1212,10 @@ export class EmailTransport implements ResourceAdapter {
   private async search(ref: string, query: string): Promise<Page<MailSummary>> {
     const text = query.trim()
     if (!text) throw new Error('搜索内容不能为空')
+    // 本地草稿不在邮件索引里；明确报错，避免落到账号解析后说“账号不存在”。
+    if (isDraftsRef(ref)) {
+      throw new Error('本地草稿不支持搜索；请用 ls email://drafts 查看草稿列表')
+    }
     const filters: MailQuery = { text, limit: MAX_SEARCH_ITEMS }
     if (!isRootRef(ref)) {
       const accountId = parseAccountRef(ref)
@@ -1627,6 +1881,102 @@ export class EmailTransport implements ResourceAdapter {
     return true
   }
 
+  // ─── 本地草稿 ────────────────────────────────────────────────────
+
+  /**
+   * 草稿根与单条草稿的分流；非草稿引用返回 undefined。
+   * 必须在账号解析之前调用，否则 `email://drafts` 会被当成账号 id。
+   */
+  private draftTargetOf(ref: string): { id: string | null } | undefined {
+    if (!isDraftsRef(ref)) return undefined
+    const parsed = parseDraftsRef(ref)
+    if (!parsed) throw new Error('无效的本地草稿引用')
+    return parsed
+  }
+
+  private draftsOf(): DraftsStore {
+    const drafts = this.backend.drafts
+    if (!drafts) throw new Error('本地草稿不可用')
+    return drafts
+  }
+
+  /** 草稿列表条目：只给主题、时间与引用，正文按需 read。 */
+  private draftItem(row: DraftRow): Item {
+    const ref = draftRef(row.id)
+    const account = this.backend.account(row.accountId)
+    return {
+      locator: ref,
+      ref,
+      type: 'draft',
+      title: row.subject || '(无主题)',
+      to: row.to.map(formatAddress),
+      cc: row.cc.map(formatAddress),
+      bcc: row.bcc.map(formatAddress),
+      date: row.updatedAt,
+      ...(account ? { account: account.label || account.email } : {}),
+      ...(row.bodyText ? { text: truncateText(row.bodyText) } : {}),
+    }
+  }
+
+  /**
+   * 单条本地草稿：正文纯文本按阅读流分页，内嵌图只返回通过字节校验的
+   * 位图，附件只给可读文件的 file:// 引用；不暴露 HTML、data URL 与磁盘路径。
+   */
+  private async readDraft(
+    id: string,
+    options?: ReadOptions,
+  ): Promise<Item[]> {
+    const row = await this.draftsOf().getDraft(id)
+    if (!row) throw new Error('本地草稿不存在或已删除')
+    const ref = draftRef(row.id)
+    const text =
+      row.bodyHtml && row.bodyHtml.trim()
+        ? textOfHtml(row.bodyHtml)
+        : (row.bodyText ?? '')
+    const page = pageOf(
+      { text, images: [], tokens: [] },
+      { offset: options?.offset, limit: options?.limit },
+    )
+    const images = readDraftImages(row.bodyHtml)
+    const attachments = await draftAttachmentItems(row.attachments)
+    const account = this.backend.account(row.accountId)
+    const notes: string[] = []
+    if (images.length > 0) {
+      notes.push(`正文含 ${images.length} 张内嵌图片`)
+    }
+    if (page.total > 0 && page.start >= page.total) {
+      notes.push('已到正文末尾')
+    }
+    return [
+      {
+        locator: ref,
+        ref,
+        type: 'draft',
+        title: row.subject || '(无主题)',
+        to: row.to.map(formatAddress),
+        cc: row.cc.map(formatAddress),
+        bcc: row.bcc.map(formatAddress),
+        date: row.updatedAt,
+        ...(account ? { account: account.label || account.email } : {}),
+        text: page.text,
+        textOffset: page.start,
+        textTotal: page.total,
+        ...(page.nextOffset !== undefined
+          ? { nextOffset: page.nextOffset }
+          : {}),
+        ...(notes.length > 0 ? { note: notes.join('；') } : {}),
+        ...(images.length > 0
+          ? { images: images.map(readImageMetaOf) }
+          : {}),
+        attachments,
+      },
+      ...images.flatMap((image) => {
+        const item = readImageItem(ref, image)
+        return item ? [item] : []
+      }),
+    ]
+  }
+
   // ─── 引用与账号 ──────────────────────────────────────────────────
 
   private parseRef(ref: string) {
@@ -1719,15 +2069,40 @@ function summaryItemFromSummary(row: MailSummary): Item {
   }
 }
 
+interface ReadImageResult extends ReadImage {
+  /** 已取到的 data URL；缺省表示这张图没有随本页发送。 */
+  dataUrl?: string
+  mimeType?: string
+}
+
 /**
- * 单封完整条目：正文纯文本 + 附件元数据；已保存且可读的附件带绝对
- * file:// 引用。不含 HTML、附件字节；路径只以 file:// 引用形式出现。
+ * 阅读流单封条目：本页正文 + 本页图片清单 + 下一页 offset。
+ * 图片条目紧跟其后，正文里的 `[[图片 N]]` 与图片条目标题一一对应。
+ * 不含 HTML、附件字节；路径只以 file:// 引用形式出现。
  */
-function messageItem(
+function readMessageItem(
   payload: EmailBodyPayload,
   refs: Map<string, string>,
+  page: ReadPage,
+  images: ReadImageResult[],
 ): Item {
   const ref = messageRef(payload.accountId, payload.folder, payload.uid)
+  const attachments = payload.attachments.map((item) => {
+    const readable = item.isInline ? undefined : refs.get(item.part)
+    return {
+      name: item.filename,
+      size: item.size,
+      contentType: item.contentType,
+      inline: item.isInline,
+      part: item.part,
+      ...(readable ? { ref: readable } : {}),
+    }
+  })
+  // 未保存的普通附件数：整理、总结邮件时提示模型先下载读取，避免只读
+  // 正文就交付。内嵌图随正文返回，不计入。
+  const pending = attachments.filter(
+    (item) => !item.inline && !item.ref,
+  ).length
   return {
     locator: ref,
     ref,
@@ -1738,19 +2113,168 @@ function messageItem(
     cc: payload.header.cc.map(formatAddress),
     date: payload.header.date,
     flags: payload.flags,
-    text: payload.body.text,
-    attachments: payload.attachments.map((item) => {
-      const readable = item.isInline ? undefined : refs.get(item.part)
+    text: page.text,
+    textOffset: page.start,
+    textTotal: page.total,
+    ...(page.nextOffset !== undefined ? { nextOffset: page.nextOffset } : {}),
+    ...(page.total > 0 && page.start >= page.total
+      ? { note: '已到正文末尾' }
+      : {}),
+    ...(images.length > 0
+      ? { images: images.map(readImageMetaOf) }
+      : {}),
+    ...(payload.body.textTruncated || payload.body.htmlTruncated
+      ? { truncated: true }
+      : {}),
+    attachments,
+    ...(pending > 0 ? { pendingAttachments: pending } : {}),
+  }
+}
+
+function readImageMetaOf(image: ReadImageResult): Record<string, unknown> {
+  return {
+    index: image.index,
+    ...(image.alt ? { alt: image.alt } : {}),
+    ...(image.contentType ? { contentType: image.contentType } : {}),
+    ...(image.size !== undefined ? { size: image.size } : {}),
+    status: image.dataUrl ? 'attached' : 'unavailable',
+    ...(image.dataUrl ? {} : { reason: image.reason ?? '图片暂不可用' }),
+  }
+}
+
+/** 内嵌图条目：只有真的取到字节才生成，宿主据此附上图像块。 */
+function readImageItem(ref: string, image: ReadImageResult): Item | null {
+  if (!image.dataUrl) return null
+  const block = imageBlockOf(image.dataUrl)
+  if (!block) return null
+  return {
+    locator: ref,
+    ref,
+    type: 'image',
+    title: `图片 ${image.index}${image.alt ? `：${image.alt}` : ''}`,
+    mimeType: block.mimeType,
+    ...(image.size !== undefined ? { size: image.size } : {}),
+    image: { data: block.data, mimeType: block.mimeType },
+  }
+}
+
+/** data URL → 宿主 image 字段；只接受逻辑层自己构造的 base64 形式。 */
+function imageBlockOf(
+  dataUrl: string,
+): { mimeType: string; data: string } | null {
+  const match = /^data:([^;,]+);base64,(.+)$/s.exec(dataUrl)
+  if (!match?.[1] || !match[2]) return null
+  return { mimeType: match[1], data: match[2].replace(/\s+/g, '') }
+}
+
+/** 单条草稿随读取结果返回的内嵌图数量上限，与编辑器插图上限一致。 */
+const MAX_DRAFT_READ_IMAGES = 10
+/** 单张草稿图片上限；正常编辑器草稿合计不超过 3 MB。 */
+const MAX_DRAFT_READ_IMAGE_BYTES = 5 * 1024 * 1024
+/** 单次读取的图片总量上限，避免手工构造的超大草稿拖垮结果。 */
+const MAX_DRAFT_READ_IMAGE_TOTAL_BYTES = 10 * 1024 * 1024
+
+/**
+ * 草稿正文里的内嵌图：草稿存的是 data URL，这里逐张做真实字节校验，
+ * 只把安全的位图交给宿主；SVG、伪造类型与超大图按不可用条目返回。
+ * 远程图片不随草稿返回。
+ */
+function readDraftImages(html: string | undefined): ReadImageResult[] {
+  if (!html) return []
+  const images: ReadImageResult[] = []
+  let total = 0
+  let attached = 0
+  for (const tag of html.match(/<img\b[^>]*>/gi) ?? []) {
+    if (images.length >= MAX_DRAFT_READ_IMAGES) break
+    const src = imgAttributeOf(tag, 'src')
+    if (!src || !/^data:image\//i.test(src)) continue
+    const index = images.length + 1
+    const alt = imgAttributeOf(tag, 'alt')
+    const base: ReadImageResult = {
+      index,
+      contentId: '',
+      loadable: true,
+      ...(alt ? { alt } : {}),
+    }
+    const block = imageBlockOf(src)
+    if (!block) {
+      images.push({ ...base, reason: '图片数据格式无法识别' })
+      continue
+    }
+    const bytes = Buffer.from(block.data, 'base64')
+    const checked = checkImage(bytes, block.mimeType)
+    if (checked.type === 'unsafe') {
+      images.push({ ...base, reason: '图片格式不受支持或与内容不符' })
+      continue
+    }
+    if (checked.type === 'bomb') {
+      images.push({ ...base, reason: '图片尺寸异常' })
+      continue
+    }
+    if (
+      bytes.byteLength > MAX_DRAFT_READ_IMAGE_BYTES ||
+      total + bytes.byteLength > MAX_DRAFT_READ_IMAGE_TOTAL_BYTES
+    ) {
+      images.push({
+        ...base,
+        contentType: checked.contentType,
+        size: bytes.byteLength,
+        reason: '图片超过读取上限',
+      })
+      continue
+    }
+    // 宿主的 read 结果一次最多带 6 张图；多出的明确标记为未返回。
+    if (attached >= MAX_READ_IMAGES) {
+      images.push({
+        ...base,
+        contentType: checked.contentType,
+        size: bytes.byteLength,
+        reason: `超过单次读取的 ${MAX_READ_IMAGES} 张图片上限`,
+      })
+      continue
+    }
+    attached += 1
+    total += bytes.byteLength
+    images.push({
+      ...base,
+      contentType: checked.contentType,
+      size: bytes.byteLength,
+      dataUrl: `data:${checked.contentType};base64,${block.data}`,
+    })
+  }
+  return images
+}
+
+/** 从 img 标签取属性值；只处理双引号、单引号与裸值。 */
+function imgAttributeOf(tag: string, name: string): string | undefined {
+  const pattern = new RegExp(
+    `\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    'i',
+  )
+  const match = pattern.exec(tag)
+  return match?.[1] ?? match?.[2] ?? match?.[3]
+}
+
+/** 草稿附件：可读文件给 file:// 引用，缺失文件明确标记，不暴露磁盘路径。 */
+async function draftAttachmentItems(
+  attachments: DraftAttachment[],
+): Promise<Array<Record<string, unknown>>> {
+  return Promise.all(
+    attachments.map(async (item) => {
+      const name =
+        item.name ||
+        (isAbsolute(item.path) ? basename(item.path) : '') ||
+        '附件'
+      const readable = await readableFilePath(item.path)
       return {
-        name: item.filename,
-        size: item.size,
-        contentType: item.contentType,
-        inline: item.isInline,
-        part: item.part,
-        ...(readable ? { ref: readable } : {}),
+        name,
+        ...(item.size !== undefined ? { size: item.size } : {}),
+        ...(readable
+          ? { ref: pathToFileURL(readable).href }
+          : { error: '附件文件已不存在' }),
       }
     }),
-  }
+  )
 }
 
 /** 已保存附件：只认绝对路径、普通文件、非空且当前用户可读。 */

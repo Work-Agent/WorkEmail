@@ -20,6 +20,7 @@ const PLUGIN_ID = 'email'
  */
 const AGENT_COMMANDS = new Map([
   ['email.drafts.compose', { maxGrant: undefined }],
+  ['email.drafts.delete', { maxGrant: 'once' }],
   ['email.mail.delete', { maxGrant: 'once' }],
 ])
 

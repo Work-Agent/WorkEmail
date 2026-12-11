@@ -16,11 +16,21 @@ import { basename, isAbsolute } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { EMAIL_COMMANDS, type EmailAction } from './logic/page-api'
 import {
+  hasInlinePlaceholder,
+  prepareInlineImages,
+  type InlineImageInput,
+} from './logic/inline-image'
+import {
   MAX_SEND_ATTACHMENT_BYTES,
   MAX_SEND_ATTACHMENTS,
   MAX_SEND_TOTAL_ATTACHMENT_BYTES,
 } from './logic/send'
 import { createEmailResourceGroup } from './logic/list'
+import {
+  draftRef,
+  isDraftsRef,
+  parseDraftsRef,
+} from './logic/ref'
 import { createEmailAdapter } from './logic/resource'
 import {
   activateEmailRuntime,
@@ -33,10 +43,11 @@ interface AgentCommandPolicy {
   expose: PluginCommandExposure
 }
 
-/** 一次删除的助手上限：与宿主授权卡的目标上限一致。 */
+/** 一次删除的助手上限：邮件与本地草稿共用，与宿主授权卡的目标上限一致。 */
 const MAX_AGENT_DELETE_REFS = 20
 
-// 助手只开放「写本地草稿」与「删除邮件」：发送、移动、账号修改等继续关闭。
+// 助手只开放「写本地草稿」「读附件」「删除邮件与本地草稿」：发送、移动、
+// 账号修改等继续关闭。
 // 命令行只能传字符串，因此地址用逗号分隔、正文走 text/html 字段。
 // 删除是破坏性操作：每次执行都要用户确认（maxGrant: once），不会留下常驻授权。
 const AGENT_COMMAND_POLICY: Record<string, AgentCommandPolicy> = {
@@ -53,6 +64,8 @@ const AGENT_COMMAND_POLICY: Record<string, AgentCommandPolicy> = {
       html: { type: 'string' },
       // 工作区内文件的 file:// 地址，逗号或换行分隔。
       attachments: { type: 'string' },
+      // 正文内嵌图片：工作区图片地址，正文用 <img src="inline:N"> 占位。
+      inlineImages: { type: 'string' },
     },
     expose: { agent: true },
   },
@@ -62,6 +75,13 @@ const AGENT_COMMAND_POLICY: Record<string, AgentCommandPolicy> = {
       refs: { type: 'string', required: true, display: 'ref' },
       // 缺省软删（移入回收站）；true 为永久删除。
       permanent: { type: 'boolean' },
+    },
+    expose: { agent: true, maxGrant: 'once' },
+  },
+  'drafts.delete': {
+    args: {
+      // 草稿引用（email://drafts/<id>），逗号或换行分隔。
+      refs: { type: 'string', required: true, display: 'ref' },
     },
     expose: { agent: true, maxGrant: 'once' },
   },
@@ -79,13 +99,7 @@ async function composeWithAttachments(
 ): Promise<PluginCommandInput> {
   const value = input['attachments']
   if (value === undefined || value === null || value === '') return input
-  if (typeof value !== 'string') {
-    throw new Error('attachments 参数格式不正确')
-  }
-  const refs = value
-    .split(/[,，\n]/)
-    .map((item) => item.trim())
-    .filter(Boolean)
+  const refs = fileRefsOf(value, 'attachments')
   if (refs.length === 0) return input
   if (refs.length > MAX_SEND_ATTACHMENTS) {
     throw new Error(`附件最多 ${MAX_SEND_ATTACHMENTS} 个`)
@@ -122,6 +136,61 @@ async function composeWithAttachments(
   return { ...input, attachments: staged }
 }
 
+/**
+ * 助手正文内嵌图：工作区图片读成 data URL，替换正文占位符。
+ * 与附件一样经 ctx.fs 读取，工作区边界由宿主校验。
+ */
+async function composeWithInlineImages(
+  input: PluginCommandInput,
+  ctx: PluginContext,
+): Promise<PluginCommandInput> {
+  const value = input['inlineImages']
+  const html = input['html']
+  if (value === undefined || value === null || value === '') {
+    // 占位符没配图片时直接报错，避免保存出带坏图的草稿。
+    if (typeof html === 'string' && hasInlinePlaceholder(html)) {
+      throw new Error(
+        '正文包含 inline: 占位符，缺少 inlineImages 参数（用 --inlineImages 传工作区图片）',
+      )
+    }
+    return input
+  }
+  if (typeof html !== 'string' || html.trim() === '') {
+    throw new Error('内嵌图片需要同时用 --html 提供正文')
+  }
+  const refs = fileRefsOf(value, 'inlineImages')
+  if (refs.length === 0) throw new Error('inlineImages 没有图片地址')
+
+  const files: InlineImageInput[] = []
+  for (const ref of refs) {
+    // 裸绝对路径转 file://；其余地址原样交给宿主判断是否在工作区内。
+    const url = isAbsolute(ref) ? pathToFileURL(ref).toString() : ref
+    if (!url.startsWith('file://')) {
+      throw new Error(`正文图片必须是工作区文件（file:// 地址）：${ref}`)
+    }
+    files.push({
+      name: attachmentNameOf(url),
+      bytes: await ctx.fs.read(url),
+    })
+  }
+  const prepared = prepareInlineImages(html, files)
+  const next: PluginCommandInput = { ...input, html: prepared.html }
+  // 已消费：页面 API 只接收 html，不再带图片地址列表。
+  delete next['inlineImages']
+  return next
+}
+
+/** 逗号、中文逗号或换行分隔的文件地址列表。 */
+function fileRefsOf(value: unknown, field: string): string[] {
+  if (typeof value !== 'string') {
+    throw new Error(`${field} 参数格式不正确`)
+  }
+  return value
+    .split(/[,，\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
 /** 从 file:// 地址取附件显示名；解析失败时退回占位名。 */
 function attachmentNameOf(url: string): string {
   try {
@@ -149,6 +218,46 @@ function deleteInputOf(input: PluginCommandInput): PluginCommandInput {
   return { ...input, refs }
 }
 
+/**
+ * 助手删除本地草稿：只接受 email://drafts/<id>。
+ * 先确认所有目标都存在再逐条删除，避免批量执行到一半才发现坏引用；
+ * 每次删除都会通知页面刷新草稿列表。
+ */
+async function deleteLocalDrafts(
+  input: PluginCommandInput,
+): Promise<{ ids: string[] }> {
+  const value = input['refs']
+  if (typeof value !== 'string') throw new Error('缺少草稿引用')
+  const refs = value
+    .split(/[,，\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  if (refs.length === 0) throw new Error('缺少草稿引用')
+  const ids: string[] = []
+  for (const ref of refs) {
+    const id = (isDraftsRef(ref) ? parseDraftsRef(ref) : null)?.id
+    if (!id) {
+      throw new Error(
+        `只能删除本地草稿：${ref}（格式 email://drafts/<id>）`,
+      )
+    }
+    if (!ids.includes(id)) ids.push(id)
+  }
+  if (ids.length > MAX_AGENT_DELETE_REFS) {
+    throw new Error(`一次最多删除 ${MAX_AGENT_DELETE_REFS} 条草稿`)
+  }
+  const runtime = requireRuntime()
+  for (const id of ids) {
+    if (!(await runtime.local.getDraft(id))) {
+      throw new Error(`本地草稿不存在：${draftRef(id)}`)
+    }
+  }
+  for (const id of ids) {
+    await runtime.api['drafts.delete']({ id })
+  }
+  return { ids }
+}
+
 const commands: Record<string, PluginCommand> = {}
 for (const [action, spec] of Object.entries(EMAIL_COMMANDS)) {
   const policy = AGENT_COMMAND_POLICY[action]
@@ -158,12 +267,16 @@ for (const [action, spec] of Object.entries(EMAIL_COMMANDS)) {
     // 插件命令默认不向助手开放；邮件文本由资源适配器按需读取。
     expose: policy?.expose ?? { agent: false },
     run: async (input, ctx) => {
-      const raw =
-        action === 'drafts.compose'
-          ? await composeWithAttachments(input, ctx)
-          : action === 'mail.delete'
-            ? deleteInputOf(input)
-            : input
+      let raw = input
+      if (action === 'drafts.compose') {
+        raw = await composeWithAttachments(input, ctx)
+        raw = await composeWithInlineImages(raw, ctx)
+      } else if (action === 'mail.delete') {
+        raw = deleteInputOf(input)
+      } else if (action === 'drafts.delete') {
+        // 页面动作只删单条；助手批量删除在命令层拆开并统一校验。
+        return deleteLocalDrafts(input)
+      }
       return requireRuntime().api[action as EmailAction](raw)
     },
   }

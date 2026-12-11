@@ -18,6 +18,14 @@ import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'nod
 const TMP_PREFIX = 'tmp:'
 const MAX_RELATIVE_LENGTH = 4096
 
+/**
+ * 确保目录存在。recursive mkdir 本身幂等：目录已存在时不报错，
+ * 也不会像 exists + mkdir 那样有检查与创建之间的竞态。
+ */
+export async function ensureDirectory(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+}
+
 export interface EmailFilesHost {
   /** 插件私有临时目录；tmp: token 的根。 */
   tempDir: string
@@ -32,6 +40,14 @@ export class EmailFiles {
 
   constructor(host: EmailFilesHost) {
     this.host = host
+  }
+
+  /**
+   * 确保插件临时目录存在。宿主只分配 tempDir 路径，不保证目录已创建；
+   * 插件安装/更新时宿主还会清掉它，所以启动时必须主动建一次。
+   */
+  async ensureTempDir(): Promise<void> {
+    await ensureDirectory(this.host.tempDir)
   }
 
   /** 插件自己写出的临时文件 → tmp: token；路径必须在 tempDir 内。 */

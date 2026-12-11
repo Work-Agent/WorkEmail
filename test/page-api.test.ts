@@ -436,6 +436,11 @@ class FakeLocal {
   }
 }
 
+/** 助手写草稿时宿主打开页面的入参。 */
+type OpenPageInput = Parameters<
+  NonNullable<EmailPageApiDeps['openSelfPage']>
+>[0]
+
 async function setup(
   options: {
     payload?: EmailBodyPayload
@@ -447,6 +452,7 @@ async function setup(
     deliver?: EmailPageApiDeps['deliver']
     onListChanged?: EmailPageApiDeps['notifyListChanged']
     onDraftsChanged?: EmailPageApiDeps['notifyDraftsChanged']
+    onOpenSelfPage?: EmailPageApiDeps['openSelfPage']
   } = {},
 ): Promise<Harness> {
   const store = new MemoryStore()
@@ -505,6 +511,9 @@ async function setup(
       : {}),
     ...(options.onDraftsChanged
       ? { notifyDraftsChanged: options.onDraftsChanged }
+      : {}),
+    ...(options.onOpenSelfPage
+      ? { openSelfPage: options.onOpenSelfPage }
       : {}),
     deliver:
       options.deliver ??
@@ -1451,8 +1460,16 @@ test('contacts.*：增删改查与账号校验', async () => {
 })
 
 test('drafts.*：保存、列出、读取与删除', async () => {
-  let draftEvents = 0
-  const harness = await setup({ onDraftsChanged: () => { draftEvents += 1 } })
+  const draftEvents: Array<{ openDraftId?: string } | undefined> = []
+  const openedPages: OpenPageInput[] = []
+  const harness = await setup({
+    onDraftsChanged: (event) => {
+      draftEvents.push(event)
+    },
+    onOpenSelfPage: async (input) => {
+      openedPages.push(input)
+    },
+  })
   const attachDir = await mkdtemp(join(tmpdir(), 'email-draft-'))
   const attachment = join(attachDir, 'note.txt')
   await writeFile(attachment, 'draft-attachment')
@@ -1506,7 +1523,11 @@ test('drafts.*：保存、列出、读取与删除', async () => {
       /邮件账号不存在/,
     )
     // 成功保存与删除各通知一次，详情页保存后主界面的草稿计数才能刷新。
-    assert.equal(draftEvents, 2)
+    assert.equal(draftEvents.length, 2)
+    // 页面自己的保存不自动打开写信视图，只有助手写草稿才带 openDraftId。
+    assert.ok(draftEvents.every((event) => event?.openDraftId === undefined))
+    // 页面路径也不会主动拉起主界面。
+    assert.equal(openedPages.length, 0)
   } finally {
     await rm(attachDir, { recursive: true, force: true })
     await cleanup(harness)
@@ -1514,7 +1535,16 @@ test('drafts.*：保存、列出、读取与删除', async () => {
 })
 
 test('drafts.compose：助手用扁平字符串保存本地草稿', async () => {
-  const harness = await setup()
+  const draftEvents: Array<{ openDraftId?: string } | undefined> = []
+  const openedPages: OpenPageInput[] = []
+  const harness = await setup({
+    onDraftsChanged: (event) => {
+      draftEvents.push(event)
+    },
+    onOpenSelfPage: async (input) => {
+      openedPages.push(input)
+    },
+  })
   try {
     const saved = (await harness.api['drafts.compose']!({
       account: 'acc-1',
@@ -1538,6 +1568,14 @@ test('drafts.compose：助手用扁平字符串保存本地草稿', async () => 
     ])
     assert.deepEqual(saved.cc, [{ addr: 'cc@example.com' }])
     assert.equal(saved.subject, '会议纪要')
+    // 助手写完草稿要通知主界面载入这封草稿，用户才能立刻确认发送。
+    assert.equal(draftEvents.length, 1)
+    assert.equal(draftEvents[0]?.openDraftId, saved.id)
+    // 主界面没打开时，事件没有接收者；由宿主打开页面并带上草稿 id。
+    assert.deepEqual(openedPages[0], {
+      surface: 'settings',
+      query: { openDraft: saved.id },
+    })
 
     const got = (await harness.api['drafts.get']!({ id: saved.id })) as {
       bodyText?: string

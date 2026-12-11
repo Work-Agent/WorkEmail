@@ -4,6 +4,7 @@
 // accountId 必须命中引擎账号；密码只进不出。所有返回值为纯数据，不含
 // 凭证、数据库路径或附件字节。
 
+import type { PluginPageOpenInput } from '@work-studio/sdk'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import {
@@ -48,7 +49,9 @@ import { parseEmailRef, messageRef } from './ref'
 import { decodePartBytes } from './mime/body-decode'
 import { checkImage } from './mime/image-check'
 import {
+  IMAGE_EXTENSIONS,
   INLINE_IMAGE_TYPES,
+  inlineImageName,
   normalizeContentId,
   normalizeImageType,
 } from './mime/inline-image'
@@ -127,12 +130,12 @@ export const EMAIL_COMMANDS = {
   // 只落本地库、不发送；页面写信仍走 drafts.save。
   'drafts.compose': {
     summary:
-      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 用逗号分隔，body 为正文（text 同义），html 可选，attachments 为工作区文件（file:// 地址，逗号分隔，最多 20 个）',
+      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 逗号分隔；body 为纯文本（text 同义），html 为富文本（支持格式与插图，见技能说明）；inlineImages 为正文图片（file:// 地址，逗号分隔，正文用 <img src="inline:1"> 占位）；attachments 为普通附件（工作区文件，最多 20 个）',
   },
   'drafts.saveRemote': { summary: '保存草稿到服务器草稿箱' },
   'drafts.list': { summary: '列出草稿' },
   'drafts.get': { summary: '读取草稿' },
-  'drafts.delete': { summary: '删除草稿' },
+  'drafts.delete': { summary: '删除本地草稿' },
 } as const
 
 export type EmailAction = keyof typeof EMAIL_COMMANDS
@@ -210,8 +213,15 @@ export interface EmailPageApiDeps {
   /**
    * 本地草稿增删后通知页面刷新草稿计数与草稿列表。
    * 详情页与主界面是两个页面，只能靠事件同步。
+   * 助手写完草稿时带 `openDraftId`，主界面若已打开会载入该草稿供确认发送。
    */
-  notifyDraftsChanged?: () => void
+  notifyDraftsChanged?: (event?: { openDraftId?: string }) => void
+  /**
+   * 打开插件自己的页面（宿主 SDK `scope.pages.open`）。
+   * 助手写完草稿时把邮箱主界面拉到前台，query 带上草稿 id；
+   * 页面已打开时事件通道已负责载入，这里只负责激活标签。
+   */
+  openSelfPage?: (input: PluginPageOpenInput) => Promise<void>
   /** 测试注入 SMTP 投递；生产环境不传，走 nodemailer。 */
   deliver?: SendDeliver
 }
@@ -969,9 +979,14 @@ export function createEmailPageApi(
     },
 
     // 助手路径：不经过页面，也不要求窗口；直接写本地草稿箱。
+    // 写完通知主界面载入这封草稿，用户在视图区确认后再手动发送。
     'drafts.compose': async (input): Promise<DraftView> => {
       const raw = objectOf(input)
-      return saveLocalDraft(deps, await draftInputOf(deps, composeDraftOf(deps, raw)))
+      return saveLocalDraft(
+        deps,
+        await draftInputOf(deps, composeDraftOf(deps, raw)),
+        { open: true },
+      )
     },
 
     'drafts.saveRemote': async (input): Promise<DraftRemoteResult> => {
@@ -1232,14 +1247,6 @@ async function previewAttachment(
 
 const MAX_TEMP_IMAGE_BYTES = 5 * 1024 * 1024
 const TEMP_IMAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000
-const IMAGE_EXTENSIONS: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/gif': 'gif',
-  'image/webp': 'webp',
-  'image/bmp': 'bmp',
-  'image/x-ms-bmp': 'bmp',
-}
 
 
 function insideDirectory(root: string, path: string): boolean {
@@ -1285,17 +1292,6 @@ function exportAttachmentName(value: string): string {
     .slice(0, 120)
   if (!cleaned || cleaned === '.' || cleaned === '..') return 'attachment'
   return cleaned
-}
-
-function inlineImageName(value: unknown, extension: string): string {
-  const text = optionalString(value)?.trim() ?? ''
-  const cleaned = text
-    .replace(/[\\/\u0000-\u001f\u007f]/g, '')
-    .slice(0, 120)
-  if (!cleaned) return `image.${extension}`
-  return /\.[A-Za-z0-9]{1,8}$/.test(cleaned)
-    ? cleaned
-    : `${cleaned}.${extension}`
 }
 
 /** 远程图片保存名：取 URL 路径最后一段；解码失败或为空时退回默认名。 */
@@ -1836,10 +1832,28 @@ async function projectDraft(
 async function saveLocalDraft(
   deps: EmailPageApiDeps,
   draft: DraftInput,
+  options?: { open?: boolean },
 ): Promise<DraftView> {
   const row = await deps.local.saveDraft(draft)
-  // 详情页保存草稿时主界面仍在后台，必须通知它刷新草稿计数。
-  deps.notifyDraftsChanged?.()
+  // 详情页保存草稿时主界面仍在后台，必须通知它刷新草稿计数；
+  // 助手写草稿时附带 id，主界面收到后会载入写信视图。
+  deps.notifyDraftsChanged?.(
+    options?.open ? { openDraftId: row.id } : undefined,
+  )
+  if (options?.open && deps.openSelfPage) {
+    // 主界面没打开时事件没有接收者，主动拉起页面并带上草稿 id。
+    // 打开失败不影响已保存的草稿。
+    void deps.openSelfPage({
+      surface: 'settings',
+      query: { openDraft: row.id },
+    }).catch((error: unknown) => {
+      deps.log(
+        `打开草稿页面失败：${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      )
+    })
+  }
   return projectDraft(deps, row)
 }
 

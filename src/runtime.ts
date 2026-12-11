@@ -25,6 +25,8 @@ export interface EmailRuntime {
   readonly api: EmailPageApi
   readonly engine: MailEngine
   readonly store: SqliteMailStore
+  /** 联系人与草稿；资源适配器与助手删除命令共用。 */
+  readonly local: LocalStore
   readonly transport: EmailTransport
   readonly files: EmailFiles
   dispose(): Promise<void>
@@ -96,6 +98,8 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
   })
   const transport = new EmailTransport({
     store,
+    // 本地草稿不在 IMAP 索引里；资源适配器直接读草稿库。
+    drafts: local,
     bodyCache,
     tempDir: scope.tempDir,
     accounts: () => engine.enabledAccounts(),
@@ -113,6 +117,9 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     resolveInput: (token) => scope.files.resolveInput(token),
     resolveSave: (token) => scope.files.resolveSave(token),
   })
+  // 宿主只分配 tempDir 路径，不保证目录存在；插件安装/更新还会清掉它。
+  // 启动时先建好，写信附件、附件下载等落点不必再赌别处功能顺带创建。
+  await files.ensureTempDir()
   const api = createEmailPageApi({
     engine,
     store,
@@ -135,9 +142,15 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
       scope.events.emit('mail:changed', event)
     },
     // 草稿增删与账号/文件夹变化无关，单独一个事件让页面只刷新草稿；
-    // 详情页保存草稿后主界面的草稿计数也能即时更新。
-    notifyDraftsChanged: () => {
-      scope.events.emit('mail:drafts', {})
+    // 详情页保存草稿后主界面的草稿计数也能即时更新。助手写草稿时
+    // 事件带 openDraftId，主界面若已打开会载入该草稿供确认发送。
+    notifyDraftsChanged: (event) => {
+      scope.events.emit('mail:drafts', event ?? {})
+    },
+    // 助手写完草稿时把主界面拉到前台；旧宿主没有这个能力时只记录失败。
+    openSelfPage: async (input) => {
+      if (!scope.pages) throw new Error('宿主未提供页面打开能力')
+      await scope.pages.open(input)
     },
   })
 
@@ -163,6 +176,7 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     api,
     engine,
     store,
+    local,
     transport,
     files,
     async dispose(): Promise<void> {

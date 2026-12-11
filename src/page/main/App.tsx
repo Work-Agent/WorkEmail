@@ -31,7 +31,10 @@ import {
   hydrateDraftQuotes,
   remoteDraftToCompose,
 } from '../shared/compose/compose'
-import { useComposeSession } from '../shared/compose/useComposeSession'
+import {
+  isComposeDirty,
+  useComposeSession,
+} from '../shared/compose/useComposeSession'
 import { useToast } from '../shared/toast'
 import {
   exportForwardAttachments,
@@ -320,6 +323,11 @@ export function App(): JSX.Element {
   const pageEventHandlerRef = useRef<
     (event: { channel: string; payload: unknown }) => void
   >(() => undefined)
+  // 助手写完草稿后由事件触发打开；用 ref 保证拿到最新渲染的会话状态。
+  // auto 表示由助手触发：不覆盖用户正在写的未保存内容。
+  const openDraftRef = useRef<
+    (draft: DraftRow, options?: { auto?: boolean }) => Promise<void>
+  >(async () => undefined)
 
   // 后台同步产生新邮件时刷新；用户正在写信/联系人时不打断。
   useEffect(() => {
@@ -338,6 +346,20 @@ export function App(): JSX.Element {
         // 详情页保存/删除草稿后刷新草稿列表与图标计数；与当前面板无关，
         // 设置页或联系人页打开时同样需要更新。
         void loadDrafts()
+        // 助手写草稿只落库；主界面已打开时载入写信视图供用户确认发送。
+        const payload = event.payload as { openDraftId?: unknown } | null
+        const openDraftId =
+          typeof payload?.openDraftId === 'string' ? payload.openDraftId : ''
+        if (openDraftId) {
+          void mailApi.drafts
+            .get(openDraftId)
+            .then((draft) => {
+              if (!draft) return
+              setPanel('mail')
+              return openDraftRef.current(draft, { auto: true })
+            })
+            .catch(() => undefined)
+        }
         return
       }
       if (event.channel === 'mail:new') {
@@ -976,7 +998,19 @@ export function App(): JSX.Element {
     }
   }
 
-  async function openDraft(draft: DraftRow): Promise<void> {
+  async function openDraft(
+    draft: DraftRow,
+    options?: { auto?: boolean },
+  ): Promise<void> {
+    // 助手自动载入时用户可能正在写另一封邮件；不覆盖未保存的内容，
+    // 草稿已经落库，提示用户到草稿箱查看。
+    if (options?.auto && compose && isComposeDirty(compose)) {
+      showNotice(
+        'warning',
+        '助手已保存草稿；当前写信内容未受影响，可在草稿箱查看新草稿',
+      )
+      return
+    }
     // 草稿只保存 cid；按 sourceRef 重新拉取正文，恢复引用图片与超限引用。
     let state = draftToCompose(draft)
     try {
@@ -992,6 +1026,30 @@ export function App(): JSX.Element {
     setComposeOpen(true)
     setDraftsView(false)
   }
+
+  // 事件 handler 只建立一次，通过 ref 调用最新渲染的 openDraft，
+  // 避免闭包里的写信会话状态过期。
+  useEffect(() => {
+    openDraftRef.current = openDraft
+  }, [openDraft])
+
+  // 助手写完草稿时宿主会打开主界面并带上 openDraft 参数。
+  // 页面启动后载入这封草稿，并清掉参数，避免刷新时重复打开。
+  useEffect(() => {
+    const openDraftId = new URLSearchParams(location.search).get('openDraft')
+    if (!openDraftId) return
+    const url = new URL(location.href)
+    url.searchParams.delete('openDraft')
+    history.replaceState(null, '', url)
+    void mailApi.drafts
+      .get(openDraftId)
+      .then((draft) => {
+        if (!draft) return
+        setPanel('mail')
+        return openDraftRef.current(draft, { auto: true })
+      })
+      .catch(() => undefined)
+  }, [])
 
   async function deleteDraft(draft: DraftRow): Promise<void> {
     if (
