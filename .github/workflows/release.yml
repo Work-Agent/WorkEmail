@@ -112,20 +112,78 @@ jobs:
             release/*.zip
             release/*.sha256
 
-      # 生成 PluginRegistry 条目；仓库配置了 Registry App 凭据时可再加自动 PR。
+      # 发布完成后把条目登记到 PluginRegistry；配置了 Registry App 凭据时直接开 PR。
+      - name: Check PluginRegistry App secrets
+        id: app-secrets
+        env:
+          APP_CLIENT_ID: ${{ secrets.REGISTRY_APP_CLIENT_ID || vars.REGISTRY_APP_CLIENT_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.REGISTRY_APP_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APP_CLIENT_ID" ] || [ -z "$APP_PRIVATE_KEY" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::缺少 REGISTRY_APP_CLIENT_ID / REGISTRY_APP_PRIVATE_KEY，本次需手动提交注册表条目。"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 注册表是公开仓库，读用默认 token 即可；写权限只交给下面的 App token。
+      - name: Checkout PluginRegistry
+        uses: actions/checkout@v7
+        with:
+          repository: Work-Agent/PluginRegistry
+          path: registry
+          fetch-depth: 0
+
       - name: Write plugin registry entry
         env:
-          REGISTRY_DIR: ${{ github.workspace }}/release/registry
+          REGISTRY_DIR: ${{ github.workspace }}/registry
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/${{ steps.meta.outputs.zip }}
           SHA256: ${{ steps.meta.outputs.sha }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: node scripts/write-registry-entry.mjs
 
+      - name: Validate PluginRegistry
+        working-directory: registry
+        run: npm run validate
+
+      - name: Create PluginRegistry app token
+        id: registry-app
+        if: steps.app-secrets.outputs.available == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.REGISTRY_APP_CLIENT_ID || vars.REGISTRY_APP_CLIENT_ID }}
+          private-key: ${{ secrets.REGISTRY_APP_PRIVATE_KEY }}
+          owner: Work-Agent
+          repositories: PluginRegistry
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open PluginRegistry pull request
+        if: steps.app-secrets.outputs.available == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.registry-app.outputs.token }}
+          path: registry
+          base: main
+          branch: release/email-${{ steps.meta.outputs.version }}
+          delete-branch: true
+          commit-message: 'chore: add email plugin ${{ steps.meta.outputs.version }}'
+          title: 'chore: add email plugin ${{ steps.meta.outputs.version }}'
+          body: |
+            Automated release from [${{ github.repository }}](${{ github.server_url }}/${{ github.repository }}).
+
+            - Release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+            - Version: `${{ steps.meta.outputs.version }}`
+            - Zip: `${{ steps.meta.outputs.zip }}`
+            - SHA256: `${{ steps.meta.outputs.sha }}`
+          add-paths: |
+            plugins/email.json
+
       - name: Upload registry entry
         uses: actions/upload-artifact@v4
         with:
           name: plugin-registry-entry
-          path: release/registry/plugins/email.json
+          path: registry/plugins/email.json
 
       - name: Write job summary
         run: |
@@ -135,7 +193,11 @@ jobs:
             echo "- Zip: \`${{ steps.meta.outputs.zip }}\`"
             echo "- SHA256: \`${{ steps.meta.outputs.sha }}\`"
             echo ''
-            echo '把 artifact `plugin-registry-entry` 中的 `plugins/email.json` 提交到'
-            echo '[Work-Agent/PluginRegistry](https://github.com/Work-Agent/PluginRegistry)，'
-            echo '即可出现在宿主左侧「可安装」列表。'
+            if [ '${{ steps.app-secrets.outputs.available }}' = 'true' ]; then
+              echo '已向 [Work-Agent/PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 提交 PR；'
+              echo '首次上架需人工 review，之后仅版本更新会自动合并。'
+            else
+              echo '本仓库未配置 Registry App 凭据，请把 artifact `plugin-registry-entry` 中的'
+              echo '`plugins/email.json` 手动提交到 [Work-Agent/PluginRegistry](https://github.com/Work-Agent/PluginRegistry)。'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
