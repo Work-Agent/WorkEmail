@@ -944,23 +944,11 @@ select {
   font-weight: 600;
 }
 
-.rail-drafts {
-  position: relative;
-}
-
-.rail-drafts .rail-count {
-  position: absolute;
-  top: -4px;
-  right: -4px;
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--biz-accent);
-  color: #fff;
-  font-size: 10px;
-  line-height: 15px;
-  text-align: center;
+/* 写信打开时主按钮保持按下态，与其他导航项的选中互斥。 */
+.rail-compose.active {
+  background: var(--biz-accent-hover);
+  border-color: var(--biz-accent-hover);
+  box-shadow: 0 0 0 2px var(--biz-accent-dim);
 }
 
 .rail-scroll {
@@ -1101,6 +1089,12 @@ select {
   font-size: 12px;
   text-align: left;
   cursor: pointer;
+}
+
+/* 导航项文字占满剩余宽度，数量等辅助信息靠右。 */
+.rail-nav-label {
+  flex: 1;
+  min-width: 0;
 }
 
 .rail-nav-item:hover {

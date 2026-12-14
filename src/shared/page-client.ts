@@ -49,6 +49,16 @@ export async function hostCommand<T = unknown>(
   )
 }
 
+/**
+ * 更新当前标签的标题；只改标签文字，不改变地址与页面状态。
+ * 独立浏览器预览时宿主没有注入工作区，静默跳过。
+ */
+export async function setTabTitle(title: string): Promise<void> {
+  const workspaceId = workStudioBridge()?.workspaceId
+  if (!workspaceId) return
+  await hostCommand('shell', `${workspaceId}/views`, 'title', { title })
+}
+
 /** 用户拖放 / 选择的 File → 宿主导入 token。 */
 export function fileTokenOf(file: File): Promise<FileToken> {
   return bridgeOrThrow().fileToken(file)

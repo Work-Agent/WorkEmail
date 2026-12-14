@@ -16,13 +16,14 @@ import { Mail, Settings } from 'lucide-react'
 import {
   describeError,
   hostCommand,
+  setTabTitle,
   workStudioBridge,
 } from '../../shared/page-client'
 import { mailApi } from '../shared/api'
 import { ComposePanel } from '../shared/compose/ComposePanel'
 import { ContactsPanel } from './ContactsPanel'
 import { DraftsView } from './DraftsView'
-import { FolderRail, type Panel } from './FolderRail'
+import { FolderRail, type Panel, displayFolderName } from './FolderRail'
 import { MessageList, type SearchFilters } from './MessageList'
 import { SettingsPanel } from './SettingsPanel'
 import {
@@ -507,6 +508,23 @@ export function App(): JSX.Element {
   const currentFolderInfo = state?.folders[accountId]?.find(
     (item) => item.name === folder,
   )
+  // 宿主标签跟随当前视图：写信优先，其次底部选项卡；邮件列表显示文件夹名。
+  // 草稿箱属于邮件面板内部视图，只在 panel 为 mail 时参与判断。
+  const composeVisible = composeOpen && compose !== null
+  const tabTitle = composeVisible
+    ? '邮件 写信'
+    : panel === 'contacts'
+      ? '邮件 联系人'
+      : panel === 'settings'
+        ? '邮件 设置'
+        : draftsView
+          ? '邮件 本地草稿'
+          : currentFolderInfo
+            ? `邮件 ${displayFolderName(currentFolderInfo.name)}`
+            : '邮件'
+  useEffect(() => {
+    void setTabTitle(tabTitle).catch(() => undefined)
+  }, [tabTitle])
   const currentFolderTotal = currentFolderInfo?.totalCount ?? 0
   // 已发送/草稿列表展示收件人；搜索结果跨文件夹，仍按发件人展示。
   const showRecipients = !searchActive && isRecipientFolder(currentFolderInfo)
@@ -1188,6 +1206,8 @@ export function App(): JSX.Element {
         selectedFolder={folder}
         syncing={syncing}
         panel={panel}
+        draftsView={draftsView}
+        composing={composeVisible}
         draftCount={drafts.length}
         onSelectFolder={selectFolder}
         onRefreshFolders={(id) => void refreshFolders(id)}
@@ -1196,10 +1216,8 @@ export function App(): JSX.Element {
         onPanel={(next) => {
           hideCompose()
           setPanel(next)
-          if (next === 'mail') {
-            setDraftsView(false)
-            void loadList()
-          }
+          // 草稿箱是邮件面板的内部视图；切到其他面板时一并退出。
+          setDraftsView(false)
         }}
       />
 
@@ -1212,7 +1230,6 @@ export function App(): JSX.Element {
             loading={draftsLoading}
             onOpen={openDraft}
             onDelete={(draft) => void deleteDraft(draft)}
-            onClose={() => setDraftsView(false)}
           />
         )}
 

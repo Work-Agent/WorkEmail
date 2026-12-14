@@ -24,6 +24,8 @@ interface FolderRailProps {
   selectedFolder: string
   syncing: string[]
   panel: Panel
+  draftsView: boolean
+  composing: boolean
   draftCount: number
   onSelectFolder(accountId: string, folder: string): void
   onRefreshFolders(accountId: string): void
@@ -39,6 +41,8 @@ export function FolderRail({
   selectedFolder,
   syncing,
   panel,
+  draftsView,
+  composing,
   draftCount,
   onSelectFolder,
   onRefreshFolders,
@@ -53,21 +57,15 @@ export function FolderRail({
         <div className="rail-head-actions">
           <button
             type="button"
-            className="btn btn-primary"
+            className={`btn btn-primary rail-compose${
+              composing ? ' active' : ''
+            }`}
             title="写邮件"
+            aria-pressed={composing}
             onClick={onCompose}
           >
             <PenLine size={14} />
             写信
-          </button>
-          <button
-            type="button"
-            className="icon-btn rail-drafts"
-            title="本地草稿"
-            onClick={onDrafts}
-          >
-            <FileText size={15} />
-            {draftCount > 0 && <span className="rail-count">{draftCount}</span>}
           </button>
         </div>
       </div>
@@ -78,7 +76,12 @@ export function FolderRail({
         )}
         {accounts.map((account) => {
           const list = sortFolders(folders[account.id] ?? [])
-          const active = panel === 'mail' && account.id === selectedAccountId
+          // 草稿箱与写信都是独立视图：打开时账号与文件夹不再显示邮件选中态。
+          const active =
+            panel === 'mail' &&
+            !draftsView &&
+            !composing &&
+            account.id === selectedAccountId
           return (
             <section className="rail-account" key={account.id}>
               <div className="rail-account-head">
@@ -153,15 +156,20 @@ export function FolderRail({
       <nav className="rail-nav">
         <button
           type="button"
-          className={`rail-nav-item${panel === 'mail' ? ' active' : ''}`}
-          onClick={() => onPanel('mail')}
+          className={`rail-nav-item${
+            panel === 'mail' && draftsView && !composing ? ' active' : ''
+          }`}
+          onClick={onDrafts}
         >
-          <Inbox size={15} />
-          邮件
+          <FileText size={15} />
+          <span className="rail-nav-label">本地草稿</span>
+          {draftCount > 0 && <span className="rail-count">{draftCount}</span>}
         </button>
         <button
           type="button"
-          className={`rail-nav-item${panel === 'contacts' ? ' active' : ''}`}
+          className={`rail-nav-item${
+            panel === 'contacts' && !composing ? ' active' : ''
+          }`}
           onClick={() => onPanel('contacts')}
         >
           <Users size={15} />
@@ -169,7 +177,9 @@ export function FolderRail({
         </button>
         <button
           type="button"
-          className={`rail-nav-item${panel === 'settings' ? ' active' : ''}`}
+          className={`rail-nav-item${
+            panel === 'settings' && !composing ? ' active' : ''
+          }`}
           onClick={() => onPanel('settings')}
         >
           <Settings size={15} />
@@ -185,7 +195,8 @@ const DRAFT_PATTERN = /^(drafts|草稿|草稿箱)$/i
 const TRASH_PATTERN =
   /^(trash|deleted|deleted messages|deleted items|bin|已删除|已删除邮件|回收站|垃圾箱)$/i
 
-function displayFolderName(name: string): string {
+/** 文件夹显示名：层级路径只取最后一段（INBOX 保持原样）。 */
+export function displayFolderName(name: string): string {
   const parts = name.split(/[/.]/).filter(Boolean)
   return parts[parts.length - 1] ?? name
 }

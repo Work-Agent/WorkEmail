@@ -52,6 +52,7 @@ import {
   formatSize,
   hostCommand,
   pluginCall,
+  setTabTitle,
 } from '../shared/page-client'
 import {
   INLINE_IMAGE_TYPES,
@@ -637,6 +638,16 @@ function DetailPage(): JSX.Element {
     )
   }, [theme])
 
+  // 写信期间把宿主标签改成「邮件 写信」；退出后恢复为邮件主题。
+  // 邮件数据未加载时不碰标签，避免把宿主已设好的标题覆盖成占位文案。
+  const composeShown = composeOpen && composeSession.compose !== null
+  const tabBaseTitle = data ? data.header.subject || '(无主题)' : ''
+  useEffect(() => {
+    const title = composeShown ? '邮件 写信' : tabBaseTitle
+    if (!title) return
+    void setTabTitle(title).catch(() => undefined)
+  }, [composeShown, tabBaseTitle])
+
   if (error) return <div className="page-error">{error}</div>
   if (!data) return <div className="page-loading">正在加载邮件…</div>
 
@@ -1037,8 +1048,6 @@ function DetailPage(): JSX.Element {
       />
     )
   }
-
-  const composeShown = composeOpen && composeSession.compose !== null
 
   return (
     <div

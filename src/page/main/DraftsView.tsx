@@ -3,7 +3,7 @@
 // 草稿存在本地 SQLite；发信成功后由写信面板删除，这里负责恢复与清理。
 
 import type { JSX } from 'react'
-import { ArrowLeft, FileText, Pencil, Paperclip, Trash2 } from 'lucide-react'
+import { FileText, Pencil, Paperclip, Trash2 } from 'lucide-react'
 import { formatDate } from '../../shared/page-client'
 import { formatAddressList } from '../shared/compose/compose'
 import type { DraftRow } from '../shared/types'
@@ -13,7 +13,6 @@ interface DraftsViewProps {
   loading: boolean
   onOpen(draft: DraftRow): void
   onDelete(draft: DraftRow): void
-  onClose(): void
 }
 
 export function DraftsView({
@@ -21,17 +20,13 @@ export function DraftsView({
   loading,
   onOpen,
   onDelete,
-  onClose,
 }: DraftsViewProps): JSX.Element {
   return (
     <section className="mail-list-panel">
       <div className="list-toolbar">
-        <button type="button" className="btn btn-ghost" onClick={onClose}>
-          <ArrowLeft size={14} />
-          返回邮件
-        </button>
-        <span className="toolbar-spacer" />
-        <span className="panel-count">{drafts.length} 封草稿</span>
+        <div className="list-toolbar-main">
+          <span className="panel-count">{drafts.length} 封草稿</span>
+        </div>
       </div>
 
       <div className="mail-rows">
