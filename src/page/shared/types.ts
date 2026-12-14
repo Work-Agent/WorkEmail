@@ -4,12 +4,14 @@
 // 页面不接触凭证、正文缓存路径或附件字节。
 
 import type {
+  AccountTestResult,
   BodyCacheAccountUsage,
   BodyCacheClearResult,
   BodyCacheStats,
   BodySyncPlan,
   BodySyncProgress,
   BodySyncScope,
+  ConnectionTestResult,
   EmailAddress,
   EmailInlineImageSkipped,
   FetchLargeAttachmentsResult,
@@ -21,12 +23,14 @@ import type {
 } from '../../shared/types'
 
 export type {
+  AccountTestResult,
   BodyCacheAccountUsage,
   BodyCacheClearResult,
   BodyCacheStats,
   BodySyncPlan,
   BodySyncProgress,
   BodySyncScope,
+  ConnectionTestResult,
   FetchLargeAttachmentsResult,
   FetchedLargeAttachment,
   LargeAttachment,

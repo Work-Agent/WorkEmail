@@ -5,6 +5,7 @@
 
 import { useRef, useState } from 'react'
 import { describeError } from '../../../shared/page-client'
+import { mailErrorHints } from '../../../shared/mail-error-hints'
 import { mailApi } from '../api'
 import { composeToDraftInput, composeToSendInput } from './compose'
 import { isEditorEmpty } from './editor/editor-state'
@@ -135,8 +136,17 @@ export function useComposeSession(
       } catch {
         kept = false
       }
-      const text = `发送失败：${describeError(cause)}${
-        kept ? '。内容已保留为草稿。' : '。草稿保存也失败了，请先复制正文。'
+      const errorText = describeError(cause)
+      // 只在明确匹配到 SMTP/网络错误特征时补充可能原因，避免参数校验错误
+      // 也被套上通用排查建议。
+      const hints = mailErrorHints(
+        { protocol: 'smtp', message: errorText },
+        { fallback: false },
+      )
+      const hintText =
+        hints.length > 0 ? `可能原因：${hints.slice(0, 2).join('；')}。` : ''
+      const text = `发送失败：${errorText}${hintText ? `。${hintText}` : ''}${
+        kept ? '内容已保留为草稿。' : '草稿保存也失败了，请先复制正文。'
       }`
       setNotice({ type: 'error', text })
       options.onError?.(text)

@@ -731,23 +731,69 @@ function envelopeOf(
   return { from: account.email, to }
 }
 
-async function deliverSmtp(
-  delivery: SmtpDelivery,
-): Promise<string | undefined> {
-  const { smtp, account, raw, envelope } = delivery
-  const transport = createTransport({
+/**
+ * 创建 SMTP transporter；发信与账号“测试连接”共用同一组连接、TLS 与
+ * 超时配置，保证测试通过后实际发信走的是同样的链路。
+ */
+export function createSmtpTransport(
+  smtp: NonNullable<MailAccount['smtp']>,
+  password: string,
+) {
+  return createTransport({
     host: smtp.host,
     port: smtp.port,
     secure: smtp.secure,
     // 非隐式 TLS 时必须 STARTTLS；不接受明文投递。
     requireTLS: !smtp.secure,
-    auth: { user: smtp.login, pass: delivery.password },
+    auth: { user: smtp.login, pass: password },
     tls: { minVersion: 'TLSv1.2' },
     connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
     greetingTimeout: SMTP_GREETING_TIMEOUT_MS,
     socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
     disableUrlAccess: true,
   })
+}
+
+type SmtpDiagnosticError = Error & {
+  code?: string
+  responseCode?: number
+  timeoutType?: string
+}
+
+/** 给 SMTP 错误补上目标服务器，并保留错误码供页面给出排查建议。 */
+function smtpFailure(
+  error: unknown,
+  smtp: NonNullable<MailAccount['smtp']>,
+  password: string,
+): SmtpDiagnosticError {
+  const source =
+    error instanceof Error ? error : new Error(String(error ?? '未知错误'))
+  let message = source.message || '未知错误'
+  // 服务端偶尔会把登录名/密码片段带回错误文本，日志与页面都不能出现密码。
+  if (password && password.length >= 4) {
+    message = message.split(password).join('***')
+  }
+  const wrapped = new Error(
+    `连接 SMTP 服务器 ${smtp.host}:${smtp.port} 失败：${message}`,
+  ) as SmtpDiagnosticError
+  const raw = error as Record<string, unknown> | null
+  if (raw && typeof raw === 'object') {
+    if (typeof raw['code'] === 'string') wrapped.code = raw['code']
+    if (typeof raw['responseCode'] === 'number') {
+      wrapped.responseCode = raw['responseCode']
+    }
+    if (typeof raw['timeoutType'] === 'string') {
+      wrapped.timeoutType = raw['timeoutType']
+    }
+  }
+  return wrapped
+}
+
+async function deliverSmtp(
+  delivery: SmtpDelivery,
+): Promise<string | undefined> {
+  const { smtp, account, raw, envelope } = delivery
+  const transport = createSmtpTransport(smtp, delivery.password)
   try {
     const info = await transport.sendMail({
       envelope: { from: envelope.from || account.email, to: envelope.to },
@@ -755,6 +801,8 @@ async function deliverSmtp(
     })
     const messageId = (info as { messageId?: unknown }).messageId
     return typeof messageId === 'string' && messageId ? messageId : undefined
+  } catch (error) {
+    throw smtpFailure(error, smtp, delivery.password)
   } finally {
     transport.close()
   }

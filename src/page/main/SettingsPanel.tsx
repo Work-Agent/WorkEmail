@@ -28,9 +28,11 @@ import { mailApi } from '../shared/api'
 import { useToast } from '../shared/toast'
 import type {
   AccountInfo,
+  AccountTestResult,
   BodyCacheAccountUsage,
   BodyCacheStats,
   BodySyncProgress,
+  ConnectionTestResult,
   SecretsStatus,
 } from '../shared/types'
 
@@ -66,6 +68,19 @@ interface AccountForm {
   intervalMinutes: string
   /** 是否保持 INBOX IDLE 实时监听。 */
   idleEnabled: boolean
+}
+
+/** 发起测试时表单里的端点快照，用于在结果中标注实际测试的目标。 */
+interface TestedEndpoint {
+  host: string
+  port: string
+  secure: boolean
+}
+
+interface TestDisplay {
+  result: AccountTestResult
+  imap: TestedEndpoint
+  smtp: TestedEndpoint | null
 }
 
 interface MailServerPreset {
@@ -300,6 +315,8 @@ export function SettingsPanel({
   // 弹窗级提示：表单校验、保存与测试连接的结果显示在弹窗内，避免被遮挡
   const [formError, setFormError] = useState('')
   const [formNotice, setFormNotice] = useState('')
+  /** IMAP / SMTP 测试结果；null 表示尚未测试或已清除。 */
+  const [testDisplay, setTestDisplay] = useState<TestDisplay | null>(null)
   const [cache, setCache] = useState<BodyCacheStats | null>(null)
   const [cacheLoading, setCacheLoading] = useState(true)
   const [cacheBusy, setCacheBusy] = useState<string | null>(null)
@@ -388,12 +405,14 @@ export function SettingsPanel({
     setForm(emptyForm())
     setFormError('')
     setFormNotice('')
+    setTestDisplay(null)
   }
 
   function openEdit(account: AccountInfo): void {
     setForm(formOf(account))
     setFormError('')
     setFormNotice('')
+    setTestDisplay(null)
   }
 
   /** 常用服务商同时填充收信与发信服务器，任意一侧选择都保持成对。 */
@@ -498,6 +517,7 @@ export function SettingsPanel({
     setBusy(true)
     setFormError('')
     setFormNotice('')
+    setTestDisplay(null)
     try {
       await mailApi.saveAccount(input)
       await onChanged()
@@ -515,13 +535,35 @@ export function SettingsPanel({
   async function test(): Promise<void> {
     if (!form) return
     const input = inputOf(form)
-    if (!input) return
+    if (!input) {
+      setTestDisplay(null)
+      return
+    }
+    const imapEndpoint: TestedEndpoint = {
+      host: form.imapHost.trim(),
+      port: form.imapPort.trim(),
+      secure: form.imapSecure,
+    }
+    // 与 inputOf 保持一致：smtpHost 留空时按 imapHost 提交。
+    const smtpEndpoint: TestedEndpoint | null =
+      form.smtpEnabled || form.smtpHost.trim()
+        ? {
+            host: form.smtpHost.trim() || form.imapHost.trim(),
+            port: form.smtpPort.trim(),
+            secure: form.smtpSecure,
+          }
+        : null
     setTesting(true)
     setFormError('')
     setFormNotice('')
+    setTestDisplay(null)
     try {
-      await mailApi.testAccount(input)
-      setFormNotice('IMAP 连接成功')
+      const result = await mailApi.testAccount(input)
+      setTestDisplay({
+        result,
+        imap: imapEndpoint,
+        smtp: smtpEndpoint,
+      })
     } catch (cause) {
       setFormError(`连接测试失败：${describeError(cause)}`)
     } finally {
@@ -1118,6 +1160,7 @@ export function SettingsPanel({
             {formNotice && (
               <div className="notice settings-form-notice">{formNotice}</div>
             )}
+            {testDisplay && <TestResultNotice display={testDisplay} />}
 
             <footer className="settings-form-actions">
               <button
@@ -1127,7 +1170,7 @@ export function SettingsPanel({
                 onClick={() => void test()}
               >
                 <Activity size={14} />
-                {testing ? '测试中…' : '测试 IMAP 连接'}
+                {testing ? '测试中…' : '测试 IMAP 与 SMTP 连接'}
               </button>
               <span className="toolbar-spacer" />
               <button
@@ -1151,6 +1194,78 @@ export function SettingsPanel({
         </div>
       )}
     </section>
+  )
+}
+
+/** 连接测试结果：IMAP 与 SMTP 分开展示状态、原始错误与排查建议。 */
+function TestResultNotice({ display }: { display: TestDisplay }): JSX.Element {
+  const { result, imap, smtp } = display
+  return (
+    <div
+      className={`notice settings-form-notice settings-test-result${
+        result.ok ? '' : ' danger'
+      }`}
+    >
+      <div className="settings-test-body">
+        <TestResultRow label="IMAP" endpoint={imap} result={result.imap} />
+        <TestResultRow label="SMTP" endpoint={smtp} result={result.smtp} />
+      </div>
+    </div>
+  )
+}
+
+function TestResultRow({
+  label,
+  endpoint,
+  result,
+}: {
+  label: string
+  endpoint: TestedEndpoint | null
+  result: ConnectionTestResult
+}): JSX.Element {
+  const address = endpoint
+    ? `${endpoint.host || '未填写'}:${endpoint.port || '未填写'} · ${
+        endpoint.secure ? 'TLS' : 'STARTTLS'
+      }`
+    : ''
+  const title =
+    result.status === 'ok'
+      ? `${label} 连接成功`
+      : result.status === 'skipped'
+        ? `${label} 未测试`
+        : `${label} 连接失败`
+  const icon = result.status === 'ok' ? '✓' : result.status === 'failed' ? '✕' : '–'
+  return (
+    <div className="settings-test-item">
+      <div className={`settings-test-title ${result.status}`}>
+        <span className="settings-test-icon" aria-hidden="true">
+          {icon}
+        </span>
+        <span>
+          {title}
+          {address ? `（${address}）` : ''}
+        </span>
+      </div>
+      {result.status === 'failed' && result.message && (
+        <div className="settings-test-message">
+          <span className="settings-test-label">错误信息：</span>
+          {result.message}
+        </div>
+      )}
+      {result.status === 'skipped' && result.message && (
+        <div className="settings-test-message">{result.message}</div>
+      )}
+      {result.hints && result.hints.length > 0 && (
+        <div className="settings-test-hints">
+          <div className="settings-test-label">可能配错的情况与排查建议：</div>
+          <ul>
+            {result.hints.map((hint) => (
+              <li key={hint}>{hint}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   )
 }
 

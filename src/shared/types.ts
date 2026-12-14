@@ -253,6 +253,22 @@ export function isSmtpEnabled(
   return Boolean(account.smtp) && account.smtp?.enabled !== false
 }
 
+/** 连接测试单项（IMAP 或 SMTP）的结果。 */
+export interface ConnectionTestResult {
+  status: 'ok' | 'failed' | 'skipped'
+  /** 失败时的原始错误信息；skipped 时为跳过测试的原因。 */
+  message?: string
+  /** 可能是哪里配错了，以及对应的排查建议。 */
+  hints?: string[]
+}
+
+/** 账号连接测试结果：IMAP 与 SMTP 分别给出结论。 */
+export interface AccountTestResult {
+  ok: boolean
+  imap: ConnectionTestResult
+  smtp: ConnectionTestResult
+}
+
 /** 自动轮询间隔可选值（分钟）；账号设置下拉与逻辑层校验共用。 */
 export const POLL_INTERVAL_MINUTES = [5, 10, 30, 60] as const
 

@@ -20,6 +20,7 @@ import {
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import type {
+  AccountTestResult,
   AttachmentMeta,
   BodyCacheClearResult,
   BodyCacheStats,
@@ -63,6 +64,7 @@ import {
   type RemoteImageLoaded,
 } from './remote-image'
 import { ImapConnection } from './sync/connection'
+import { testAccountConnections } from './account-test'
 import type {
   ContactInput,
   ContactRow,
@@ -952,24 +954,33 @@ export function createEmailPageApi(
           .catch(() => null)) ||
         (await deps.secrets.get(imapSecretKey(accountId)).catch(() => null))
       if (!password) throw new Error('请先填写 SMTP 密码')
-      return sendMail(
-        {
-          dataDir: deps.dataDir,
-          connection: (id) => deps.engine.connection(id),
-          sync: (id, folder) => deps.engine.sync(id, folder),
-          log: (message) => deps.log(message),
-          ...(deps.deliver ? { deliver: deps.deliver } : {}),
-        },
-        account,
-        password,
-        {
-          ...raw,
-          accountId,
-          // token 只在页面边界；send.ts 仍按绝对路径做二次校验。
-          attachments: resolveSendFiles(deps, raw['attachments']),
-          inlineImages: resolveSendFiles(deps, raw['inlineImages']),
-        },
-      )
+      try {
+        return await sendMail(
+          {
+            dataDir: deps.dataDir,
+            connection: (id) => deps.engine.connection(id),
+            sync: (id, folder) => deps.engine.sync(id, folder),
+            log: (message) => deps.log(message),
+            ...(deps.deliver ? { deliver: deps.deliver } : {}),
+          },
+          account,
+          password,
+          {
+            ...raw,
+            accountId,
+            // token 只在页面边界；send.ts 仍按绝对路径做二次校验。
+            attachments: resolveSendFiles(deps, raw['attachments']),
+            inlineImages: resolveSendFiles(deps, raw['inlineImages']),
+          },
+        )
+      } catch (error) {
+        // 发信失败此前没有日志，事后无法判断卡在连接、TLS 还是认证。
+        const target = account.smtp
+          ? `${account.smtp.host}:${account.smtp.port}`
+          : 'SMTP 未配置'
+        deps.log(`发信失败（${target}）：${describeError(error)}`)
+        throw error
+      }
     },
 
     'contacts.list': async (input): Promise<ContactRow[]> => {
@@ -1135,7 +1146,7 @@ export function createEmailPageApi(
       return result
     },
 
-    'mail.account.test': async (input) => {
+    'mail.account.test': async (input): Promise<AccountTestResult> => {
       const raw = objectOf(input)
       // 编辑已有账号时允许沿用已保存的密码；id 必须命中现有账号。
       const existingId = optionalString(raw['id'])
@@ -1143,24 +1154,29 @@ export function createEmailPageApi(
         throw new Error('邮件账号不存在')
       }
       const account = parseAccountInput(raw, existingId || randomUUID())
-      const password =
+      const imapPassword =
         optionalString(raw['password']) ||
         (await deps.secrets.get(imapSecretKey(account.id)).catch(() => null))
-      if (!password) throw new Error('请填写密码')
-      const connection = new ImapConnection({
+      if (!imapPassword) throw new Error('请填写 IMAP 密码')
+      // 与 mail.send 保持一致：表单输入 → 已保存的 SMTP 独立密码 → IMAP 密码。
+      const smtpPassword =
+        optionalString(raw['smtpPassword']) ||
+        (await deps.secrets
+          .get(smtpSecretKey(account.id))
+          .catch(() => null)) ||
+        imapPassword
+      const result = await testAccountConnections(
         account,
-        password,
-        log: (message) => deps.log(message),
-      })
-      try {
-        await connection.run(async (client) => {
-          // NOOP 成功即证明登录与命令通道可用。
-          await client.noop()
-        })
-        return { ok: true }
-      } finally {
-        await connection.logout()
-      }
+        { imap: imapPassword, smtp: smtpPassword },
+        { log: (message) => deps.log(message) },
+      )
+      deps.log(
+        `账号连接测试（${account.label}）：IMAP ${result.imap.status}` +
+          `${result.imap.message ? `（${result.imap.message}）` : ''}，` +
+          `SMTP ${result.smtp.status}` +
+          `${result.smtp.message ? `（${result.smtp.message}）` : ''}`,
+      )
+      return result
     },
   }
 }

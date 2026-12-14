@@ -6,6 +6,7 @@
 import { pluginCall } from '../../shared/page-client'
 import type { LoadedInlineImage } from '../../shared/types'
 import type {
+  AccountTestResult,
   BodyCacheClearResult,
   BodyCacheStats,
   BodySyncScope,
@@ -274,8 +275,8 @@ export const mailApi = {
     return pluginCall('mail.account.remove', { id })
   },
 
-  testAccount(input: Record<string, unknown>): Promise<unknown> {
-    return pluginCall('mail.account.test', input)
+  testAccount(input: Record<string, unknown>): Promise<AccountTestResult> {
+    return pluginCall<AccountTestResult>('mail.account.test', input)
   },
 
   contacts: {

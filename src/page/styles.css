@@ -2859,6 +2859,68 @@ select {
   margin: 0 16px 10px;
 }
 
+.settings-test-result {
+  display: block;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.settings-test-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-test-item + .settings-test-item {
+  padding-top: 10px;
+  border-top: 1px solid var(--biz-border-subtle);
+}
+
+.settings-test-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--biz-text-secondary);
+}
+
+.settings-test-title.ok {
+  color: var(--biz-accent);
+}
+
+.settings-test-title.failed {
+  color: var(--biz-danger);
+}
+
+.settings-test-icon {
+  flex: none;
+  width: 14px;
+  text-align: center;
+}
+
+.settings-test-message {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.settings-test-label {
+  font-weight: 600;
+}
+
+.settings-test-hints {
+  margin-top: 6px;
+}
+
+.settings-test-hints ul {
+  margin: 3px 0 0;
+  padding-left: 18px;
+}
+
+.settings-test-hints li + li {
+  margin-top: 2px;
+}
+
 .settings-form-actions {
   display: flex;
   flex-wrap: wrap;
