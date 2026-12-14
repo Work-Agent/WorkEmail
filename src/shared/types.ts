@@ -182,6 +182,35 @@ export interface RemoteImage {
   alt?: string
 }
 
+/**
+ * 正文里的超大附件条目（目前只识别阿里企业邮的 __aliyun__bigattach 块）。
+ *
+ * 文件存在服务商网盘，不在 IMAP 附件结构里。阿里企业邮的下载页
+ * 会把真实文件流地址放进页面脚本，插件按该地址流式下载；链接带
+ * 有效期，失效时只能由用户在网页端重新获取。
+ */
+export interface LargeAttachment {
+  filename: string
+  /** 正文原文里的展示大小，如 "7KB"；解析不到时缺省。 */
+  sizeLabel?: string
+  /** 服务商下载页面地址。 */
+  url: string
+}
+
+/** 超大附件下载结果；ref 是落盘后的 file:// 地址，可直接交给 read。 */
+export interface FetchedLargeAttachment {
+  /** 在正文超大附件列表中的序号，从 0 开始。 */
+  index: number
+  name: string
+  size: number
+  contentType: string
+  ref: string
+}
+
+export interface FetchLargeAttachmentsResult {
+  attachments: FetchedLargeAttachment[]
+}
+
 export interface MailAccount {
   id: string
   label: string

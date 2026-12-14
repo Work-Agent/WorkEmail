@@ -8,10 +8,16 @@ import sanitizeHtml from 'sanitize-html'
 import type {
   EmailInlineImage,
   EmailInlineImageSkipped,
+  LargeAttachment,
   PendingInlineImage,
   RemoteImage,
 } from '../../shared/types'
-import { cleanAlt, normalizeContentId } from './inline-image'
+import {
+  attributeOf,
+  cleanAlt,
+  decodeEntities,
+  normalizeContentId,
+} from './inline-image'
 
 export const MAX_REMOTE_IMAGES = 100
 
@@ -156,6 +162,11 @@ export interface SanitizeInput {
   inlineImagesPending?: PendingInlineImage[]
   /** 写信引用需要知道 data URL 对应的 cid，用于归一化为 cid: 占位。 */
   markInlineCids?: boolean
+  /**
+   * 详情页/写信视图：识别阿里企业邮超大附件块，提取条目并从正文剥离。
+   * 识别不到时内容原样保留；只读正文与入库路径不传，避免丢文本。
+   */
+  stripLargeAttachments?: boolean
 }
 
 export interface SanitizedHtml {
@@ -163,6 +174,148 @@ export interface SanitizedHtml {
   remoteImages: RemoteImage[]
   /** 存在任何未内联的图片占位。 */
   inlineImagesOmitted: boolean
+  /** 从正文剥离的超大附件；未开启 stripLargeAttachments 时为空。 */
+  largeAttachments: LargeAttachment[]
+}
+
+/** 阿里企业邮超大附件下载页：只认这个固定地址，避免误伤普通链接。 */
+const ALIYUN_BIG_ATTACH_ORIGIN = 'https://work.aliyun.com'
+const ALIYUN_BIG_ATTACH_PATH =
+  '/alimail/openLinks/downloadMimeMetaDiskBigAttach'
+/** 块内文件类型图标（v4_null.png 等）的静态资源前缀。 */
+const ALIYUN_BIG_ATTACH_ICON_PREFIX =
+  'https://work.aliyun.com/reference/images/filetypes/'
+/** 下载页点击「下载」时真实文件流的路径前缀。 */
+const ALIYUN_BIG_ATTACH_DOWNLOAD_PATH = '/attachment/gdown/'
+/** 文件名 span 与下载链接在模板里相邻；限制距离，避免跨块配对。 */
+const BIG_ATTACH_TITLE_WINDOW = 3000
+
+/**
+ * 提取阿里企业邮正文里的超大附件条目。
+ *
+ * 模板结构：文件名 span 的 title 是「文件名(大小)」，后面跟一个
+ * 「进入下载页面」链接。只认下载链接的固定 host + path；其他邮箱的
+ * 超大附件结构不同，识别不到就保持正文原样。
+ */
+export function extractLargeAttachments(html: string): LargeAttachment[] {
+  return scanLargeAttachments(html).entries
+}
+
+/**
+ * 正文条目 → 服务商真实文件流地址。
+ *
+ * 下载页脚本用 encodeURIComponent(文件名) 拼路径、encodeURIComponent(id)
+ * 拼查询串；这里保持同样规则。只在用户触发下载时调用。
+ */
+export function largeAttachmentFileUrl(
+  filename: string,
+  itemId: string,
+): string {
+  return (
+    `${ALIYUN_BIG_ATTACH_ORIGIN}${ALIYUN_BIG_ATTACH_DOWNLOAD_PATH}` +
+    `${encodeURIComponent(filename)}?itemid=${encodeURIComponent(itemId)}`
+  )
+}
+
+interface LargeAttachmentScan {
+  entries: LargeAttachment[]
+  /** 超大附件块内的图片地址；剥离后不能继续算作远程图片。 */
+  imageSrcs: Set<string>
+}
+
+function scanLargeAttachments(html: string): LargeAttachmentScan {
+  const links: Array<{ index: number; url: string }> = []
+  for (const match of html.matchAll(/<a\b[^>]*>[\s\S]*?<\/a>/gi)) {
+    const tag = match[0].slice(0, match[0].indexOf('>') + 1)
+    const href = attributeOf(tag, 'href')
+    if (!href) continue
+    const url = decodeEntities(href.trim())
+    if (!isAliyunBigAttachUrl(url)) continue
+    links.push({ index: match.index ?? 0, url })
+  }
+  if (links.length === 0) {
+    return { entries: [], imageSrcs: new Set() }
+  }
+
+  const titles: Array<{ index: number; title: string }> = []
+  for (const match of html.matchAll(/<span\b[^>]*>/gi)) {
+    const title = attributeOf(match[0], 'title')
+    if (!title) continue
+    titles.push({
+      index: match.index ?? 0,
+      title: decodeEntities(title).trim(),
+    })
+  }
+
+  // 文件类型图标已在块内；块随后被剥离，图片不能进入远程图片提示。
+  // 只认阿里企业邮文件类型图标的固定路径：窗口内可能出现正文自己的
+  // 远程图片，按域名收会把它从“显示图片”列表里误删。
+  const imageSrcs = new Set<string>()
+  for (const link of links) {
+    const start = Math.max(0, link.index - BIG_ATTACH_TITLE_WINDOW)
+    for (const match of html
+      .slice(start, link.index)
+      .matchAll(/<img\b[^>]*>/gi)) {
+      const src = attributeOf(match[0], 'src')
+      if (!src) continue
+      const value = decodeEntities(src.trim())
+      if (value.startsWith(ALIYUN_BIG_ATTACH_ICON_PREFIX)) imageSrcs.add(value)
+    }
+  }
+
+  const entries = links.map((link) => {
+    // 同一附件里文件名在链接之前；取窗口内最近的一个 title。
+    const title = titles
+      .filter(
+        (item) =>
+          item.index < link.index &&
+          link.index - item.index <= BIG_ATTACH_TITLE_WINDOW,
+      )
+      .at(-1)
+    const parsed = title ? filenameAndSize(title.title) : null
+    return {
+      filename: parsed?.filename ?? '超大附件',
+      ...(parsed?.sizeLabel ? { sizeLabel: parsed.sizeLabel } : {}),
+      url: link.url,
+    }
+  })
+  return { entries, imageSrcs }
+}
+
+/** 「报告(最终).pdf(7KB)」按最后一个括号拆文件名与大小。 */
+function filenameAndSize(
+  value: string,
+): { filename: string; sizeLabel?: string } | null {
+  const match = /^(.*)\s*\(([^()]{1,24})\)$/.exec(value)
+  if (!match) return null
+  const filename = cleanAlt(match[1]?.trim())
+  if (!filename) return null
+  return { filename, sizeLabel: match[2]!.trim() }
+}
+
+function isAliyunBigAttachUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return (
+      url.protocol === 'https:' &&
+      url.origin === ALIYUN_BIG_ATTACH_ORIGIN &&
+      url.pathname === ALIYUN_BIG_ATTACH_PATH
+    )
+  } catch {
+    return false
+  }
+}
+
+/** 服务商插入的超大附件容器；class 转成 data-big-attach 后才不会被过滤。 */
+function isBigAttachBlock(frame: {
+  tag: string
+  attribs: Record<string, string>
+}): boolean {
+  return frame.tag === 'div' && frame.attribs['data-big-attach'] === 'true'
+}
+
+function isBigAttachClass(value: string | undefined): boolean {
+  return /(?:^|\s)__aliyun__bigattach(?:\s|$)/.test(value ?? '')
 }
 
 const PLACEHOLDER_TEXT: Record<string, string> = {
@@ -198,6 +351,11 @@ export function sanitizeEmailHtml(
   const remoteImages: RemoteImage[] = []
   const seenRemote = new Set<string>()
   let inlineImagesOmitted = false
+  const largeAttachScan =
+    options.stripLargeAttachments === true
+      ? scanLargeAttachments(input)
+      : { entries: [], imageSrcs: new Set<string>() }
+  const largeAttachments = largeAttachScan.entries
 
   const html = sanitizeHtml(input, {
     allowedTags: ALLOWED_TAGS,
@@ -211,6 +369,8 @@ export function sanitizeEmailHtml(
         'width',
         'height',
         'style',
+        // div transform 写入：class 会在属性过滤时被删除，先落成受控标记。
+        'data-big-attach',
       ],
       a: ['href', 'title', 'data-email-link'],
       img: [
@@ -267,7 +427,21 @@ export function sanitizeEmailHtml(
     allowProtocolRelative: false,
     allowedStyles: ALLOWED_STYLES,
     nonTextTags: ['style', 'script', 'textarea', 'option', 'noscript'],
+    // 识别到超大附件时移除整个服务商容器（含文件类型图标），由详情页
+    // 换成结构化列表；没有识别结果时完全不启用，正文保持原样。
+    ...(largeAttachments.length > 0
+      ? { exclusiveFilter: (frame) => isBigAttachBlock(frame) }
+      : {}),
     transformTags: {
+      div: (tagName, attribs) => {
+        const cleaned = stripUnsafeAttributes(attribs)
+        // class 不在允许属性里，onopentag 阶段会被原地删除；先转成
+        // 允许保留的标记，exclusiveFilter 闭合时才能认出整个块。
+        if (isBigAttachClass(attribs['class'])) {
+          cleaned['data-big-attach'] = 'true'
+        }
+        return { tagName, attribs: cleaned }
+      },
       a: (tagName, attribs) => {
         const cleaned = stripUnsafeAttributes(attribs)
         const href = (attribs['href'] ?? '').trim()
@@ -344,7 +518,14 @@ export function sanitizeEmailHtml(
     },
   })
 
-  return { html, remoteImages, inlineImagesOmitted }
+  // 块内图标已经随块剥离，不能再计入“正文包含 N 张远程图片”的提示。
+  for (let index = remoteImages.length - 1; index >= 0; index -= 1) {
+    if (largeAttachScan.imageSrcs.has(remoteImages[index]!.src)) {
+      remoteImages.splice(index, 1)
+    }
+  }
+
+  return { html, remoteImages, inlineImagesOmitted, largeAttachments }
 }
 
 /** 丢弃原邮件自带的 data-*、srcset 与事件属性（后续只写受控值）。 */

@@ -12,6 +12,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
 import {
   access,
+  copyFile,
   mkdir,
   readFile,
   rename,
@@ -20,6 +21,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type {
@@ -45,7 +47,9 @@ import type {
   EmailBodyPayload,
   EmailInlineImage,
   EmailInlineImageSkipped,
+  FetchLargeAttachmentsResult,
   InlineImageSkipReason,
+  LargeAttachment,
   LoadedInlineImage,
   MailAccount,
   PendingInlineImage,
@@ -71,7 +75,11 @@ import {
   type InlineSelection,
 } from './mime/inline-image'
 import { checkImage } from './mime/image-check'
-import { sanitizeEmailHtml } from './mime/sanitize'
+import {
+  extractLargeAttachments,
+  largeAttachmentFileUrl,
+  sanitizeEmailHtml,
+} from './mime/sanitize'
 import {
   buildReadText,
   MAX_READ_IMAGES,
@@ -127,6 +135,18 @@ const MAX_FETCH_ATTACHMENT_BYTES = 25 * 1024 * 1024
 const MAX_FETCH_TOTAL_BYTES = 40 * 1024 * 1024
 /** 助手读附件：单次调用最多处理的附件数。 */
 const MAX_FETCH_ATTACHMENTS = 20
+/**
+ * 超大附件读取上限。超大附件本就不适合整块进 AI 上下文，超过这个
+ * 大小提示用户自行下载；流式写盘时也按此上限截断。
+ */
+const MAX_FETCH_LARGE_ATTACHMENT_BYTES = 100 * 1024 * 1024
+/** 超大附件文件流下载超时；服务商网盘可能比 IMAP 慢。 */
+const LARGE_ATTACHMENT_TIMEOUT_MS = 10 * 60_000
+/** 服务商下载页体积上限；正常模板只有几 KB。 */
+const MAX_LARGE_ATTACHMENT_PAGE_BYTES = 256 * 1024
+/** 下载页按 UA 返回模板；用常规浏览器 UA 请求文件流。 */
+const LARGE_ATTACHMENT_UA =
+  'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 /** 单个附件的下载超时。 */
 const ATTACHMENT_TIMEOUT_MS = 60_000
 /** 落盘文件名上限（UTF-8 字节）；给候选前缀与文件系统留余量。 */
@@ -162,6 +182,39 @@ export interface FetchedAttachment {
 
 export interface FetchAttachmentsResult {
   attachments: FetchedAttachment[]
+}
+
+/** locate 结果里的普通附件：只报告本地是否有可读副本。 */
+export interface LocatedAttachment {
+  name: string
+  part: string
+  size: number
+  contentType: string
+  inline: boolean
+  saved: boolean
+  ref?: string
+}
+
+/** locate 结果里的超大附件：不返回服务商下载地址。 */
+export interface LocatedLargeAttachment {
+  index: number
+  name: string
+  sizeLabel?: string
+  /** 本地副本大小；未保存时缺省。 */
+  size?: number
+  saved: boolean
+  ref?: string
+}
+
+/**
+ * 免授权定位结果：saved 表示磁盘上存在可读副本；ref 只在 saved 时出现。
+ */
+export interface LocateAttachmentsResult {
+  ref: string
+  attachments: LocatedAttachment[]
+  largeAttachments: LocatedLargeAttachment[]
+  pendingAttachments: number
+  pendingLargeAttachments: number
 }
 
 /** 命令上下文里只依赖读文件与资源访问两件事。 */
@@ -206,8 +259,10 @@ export class EmailTransport implements ResourceAdapter {
         '删除本地草稿用 email.drafts.delete，不用 mail.delete；' +
         'grep 范围由 ref 决定：根=全部账号，账号=单账号，文件夹=单文件夹；' +
         'read 单封返回纯文本、附件元数据与可读附件的 file:// 引用。' +
-        '带 ref 的附件可直接 read；不带 ref 的附件先调用 ' +
-        'email.attachment.fetch（参数 ref、part），拿到返回的 ref 后再 read。' +
+        '带 ref 的附件可直接 read；不确定本地是否已保存时先用 ' +
+        'email.attachment.locate（只读、免授权、不下载）查看 saved/ref；' +
+        '确认没有可读副本再调用 email.attachment.fetch（参数 ref、part），' +
+        '拿到返回的 ref 后再 read。' +
         '下载会保存到用户的附件下载目录；未设置时保存在当前工作区的 ' +
         `${DEFAULT_ATTACHMENT_DIR} 目录。docx/pptx 的资源 read 直接返回内容；` +
         'pdf/xlsx 只返回元数据，需要再调用 pdf.read / xlsx.read。' +
@@ -352,29 +407,106 @@ export class EmailTransport implements ResourceAdapter {
     // 中的位置进入本页，字节以宿主支持的 image 字段随结果返回。
     // 正文仍走首屏路径，本页未缓存的图片才逐张加载，不替详情页预取。
     const payload = await this.payloadFastOf(ref)
-    const rows = await this.backend.store.listAttachments({
+    const target: MailRef = {
       accountId: payload.accountId,
       folder: payload.folder,
       uid: payload.uid,
-    })
+    }
+    const rows = await this.backend.store.listAttachments(target)
     const reading = buildReadText(payload.body, payload.attachments)
     const page = pageOf(reading, {
       offset: options?.offset,
       limit: options?.limit,
     })
-    const images = await this.loadReadImages(ref, payload, page.images)
+    const [images, refs, largeSaves] = await Promise.all([
+      this.loadReadImages(ref, payload, page.images),
+      readableAttachmentRefs(rows),
+      this.readableLargeAttachmentSaves(target),
+    ])
     return [
-      readMessageItem(
-        payload,
-        await readableAttachmentRefs(rows),
-        page,
-        images,
-      ),
+      readMessageItem(payload, refs, page, images, largeSaves),
       ...images.flatMap((image) => {
         const item = readImageItem(ref, image)
         return item ? [item] : []
       }),
     ]
+  }
+
+  /**
+   * 免授权的只读定位：只查本地索引、正文缓存与已保存文件，不触发
+   * IMAP，也不访问服务商下载页。助手在调用需要授权的 fetch 之前先用
+   * 它确认本地是否已有可读副本，避免为一次纯本地复用弹授权卡。
+   *
+   * 只返回文件名、大小与 file:// 引用；savedPath、数据库路径与服务商
+   * 下载地址都不进入结果。
+   */
+  async locateAttachments(ref: string): Promise<LocateAttachmentsResult> {
+    const parsed = this.parseRef(ref)
+    if (parsed.type !== 'message') {
+      throw new Error('附件只能从单封邮件读取')
+    }
+    const target: MailRef = {
+      accountId: parsed.accountId,
+      folder: parsed.folder,
+      uid: parsed.uid,
+    }
+    const summary = await this.messageOf(
+      target.accountId,
+      target.folder,
+      target.uid,
+    )
+    const rows = await this.backend.store.listAttachments(target)
+    // 正文缓存不存在时超大附件列表为空：正常流程先 read，缓存已写入。
+    const [refs, largeSaves, cached] = await Promise.all([
+      readableAttachmentRefs(rows),
+      this.readableLargeAttachmentSaves(target),
+      this.backend.bodyCache
+        .read(target, summary.uidValidity)
+        .catch(() => null),
+    ])
+
+    const attachments: LocatedAttachment[] = rows.map((row) => {
+      // 内嵌图随正文返回，不进入保存链路，与 read 的语义保持一致。
+      const readable = row.isInline ? undefined : refs.get(row.part)
+      return {
+        name: row.filename,
+        part: row.part,
+        size: row.size,
+        contentType: row.contentType,
+        inline: row.isInline,
+        saved: readable !== undefined,
+        ...(readable ? { ref: readable } : {}),
+      }
+    })
+
+    const html = cached?.html
+    const entries = html ? extractLargeAttachments(html) : []
+    const largeAttachments: LocatedLargeAttachment[] = entries.map(
+      (entry, index) => {
+        // 稳定身份是下载页 URL 的 id 参数；解析失败按未保存处理。
+        const { itemId } = parseLargeAttachmentUrl(entry.url)
+        const saved = itemId ? largeSaves.get(itemId) : undefined
+        return {
+          index,
+          name: entry.filename,
+          ...(entry.sizeLabel ? { sizeLabel: entry.sizeLabel } : {}),
+          ...(saved ? { size: saved.size } : {}),
+          saved: saved !== undefined,
+          ...(saved ? { ref: pathToFileURL(saved.path).href } : {}),
+        }
+      },
+    )
+
+    return {
+      ref: messageRef(target.accountId, target.folder, target.uid),
+      attachments,
+      largeAttachments,
+      pendingAttachments: attachments.filter(
+        (item) => !item.inline && !item.ref,
+      ).length,
+      pendingLargeAttachments: largeAttachments.filter((item) => !item.ref)
+        .length,
+    }
   }
 
   async grep(ref: string, query: string): Promise<Item[]> {
@@ -717,8 +849,8 @@ export class EmailTransport implements ResourceAdapter {
    * 助手按需下载附件：已保存且可读的直接返回引用；缺失的写到用户设置的
    * 附件下载目录，未设置时写入当前工作区 emailAttachment。只处理单封邮件。
    *
-   * 落点优先级：原 saved_path（文件缺失但目录可用）→ 设置目录 → 默认目录。
-   * 目标目录写入失败直接报错，不静默改写到其他目录。
+   * 落点优先级：设置目录 → 原 saved_path（未设置目录且文件缺失但目录
+   * 可用）→ 默认目录。目标目录写入失败直接报错，不静默改写到其他目录。
    *
    * 不传 part 时只处理普通附件；显式指定 part 时也允许下载内嵌图——
    * 内嵌图走正文缓存/按需加载，不走 IMAP part。
@@ -823,6 +955,408 @@ export class EmailTransport implements ResourceAdapter {
     return { attachments: results }
   }
 
+  /**
+   * 页面「下载」单个普通附件：落到设置目录或工作区 emailAttachment。
+   *
+   * 与助手 attachment.fetch 共用下载与落点，但不套用助手的单次大小
+   * 预算：页面一次只下一个，且用户点「下载」就是要文件本身。
+   */
+  async downloadAttachmentTo(
+    ref: string,
+    part: string,
+    ctx: FetchContext,
+  ): Promise<FetchAttachmentsResult> {
+    const parsed = this.parseRef(ref)
+    if (parsed.type !== 'message') {
+      throw new Error('附件只能从单封邮件读取')
+    }
+    if (part.length > 64 || !/^[0-9]+(?:\.[0-9]+)*$/.test(part)) {
+      throw new Error('附件标识格式不正确')
+    }
+    const summary = await this.messageOf(
+      parsed.accountId,
+      parsed.folder,
+      parsed.uid,
+    )
+    // 从未打开过正文时本地索引里没有附件结构；复用正文链路补一次。
+    let attachments = summary.attachments
+    if (attachments.length === 0) {
+      attachments = (await this.payloadOf(ref)).attachments
+    }
+    const attachment = attachments.find((item) => item.part === part)
+    if (!attachment) throw new Error('附件不存在')
+
+    const saved = await this.savedPathsOf(parsed)
+    // 已有可读副本时直接复用，不重复下载。
+    const local = await readableFilePath(saved.get(part))
+    if (local) {
+      return {
+        attachments: [fetchedItem(attachment, pathToFileURL(local).href)],
+      }
+    }
+    const result = attachment.isInline
+      ? await this.fetchInlineAttachment(summary, attachment, ctx)
+      : fetchedItem(
+          attachment,
+          (
+            await this.fetchOneAttachment(
+              summary,
+              attachment,
+              saved.get(part),
+              ctx,
+            )
+          ).ref,
+        )
+    return { attachments: [result] }
+  }
+
+  /**
+   * 助手/页面按需下载正文里的超大附件。
+   *
+   * 服务商下载页的脚本里有真实文件流地址；先按正文文件名构造并探测，
+   * 失败时以下载页解析结果为准。取回字节后走与普通附件相同的落点
+   * （设置目录 → 工作区 emailAttachment），已有同名同大小文件直接复用。
+   * 下载由用户点击或助手授权触发，不做任何自动预取。
+   */
+  async fetchLargeAttachment(
+    ref: string,
+    index: number,
+    ctx: FetchContext,
+  ): Promise<FetchLargeAttachmentsResult> {
+    const { payload, entry } = await this.largeAttachmentEntry(ref, index)
+    const target: MailRef = {
+      accountId: payload.accountId,
+      folder: payload.folder,
+      uid: payload.uid,
+    }
+    const { itemId } = parseLargeAttachmentUrl(entry.url)
+
+    const meta: AttachmentMeta = {
+      part: `large-${index}`,
+      filename: entry.filename,
+      contentType: 'application/octet-stream',
+      size: 0,
+      disposition: 'attachment',
+      isInline: false,
+    }
+
+    // 先查保存记录：链接过期也不影响复用本地副本，且完全不访问网络。
+    const local = itemId
+      ? (await this.readableLargeAttachmentSaves(target)).get(itemId)
+      : undefined
+    if (local) {
+      return largeAttachmentResult(
+        index,
+        meta,
+        local.size,
+        pathToFileURL(local.path).href,
+      )
+    }
+
+    const configured = this.configuredAttachmentDir()
+    const source = await this.largeAttachmentSource(entry)
+    const existing = await this.existingLargeAttachment(
+      meta,
+      payload.uid,
+      source.size,
+      configured,
+      ctx,
+    )
+    if (existing) {
+      await this.persistLargeAttachmentSave(
+        target,
+        itemId,
+        entry.filename,
+        existing.size,
+        existing.path,
+      )
+      return largeAttachmentResult(index, meta, existing.size, existing.ref)
+    }
+
+    const data = await this.downloadLargeAttachment(source)
+    const file = configured
+      ? await this.writeBytesToDirectory(data, meta, payload.uid, configured)
+      : await this.writeBytesToWorkspace(data, meta, payload.uid, ctx)
+    await this.persistLargeAttachmentSave(
+      target,
+      itemId,
+      entry.filename,
+      data.byteLength,
+      file.path,
+    )
+    return largeAttachmentResult(index, meta, data.byteLength, file.ref)
+  }
+
+  /**
+   * 另存超大附件：目标路径由页面经宿主 save token 解析而来。已有可读
+   * 本地副本时直接复制（同路径直接返回），否则下载后原子写入；成功后
+   * 把目标写成保存记录，供下次免下载复用。
+   */
+  async saveLargeAttachmentTo(
+    ref: string,
+    index: number,
+    destination: string,
+  ): Promise<{ name: string; size: number }> {
+    const { payload, entry } = await this.largeAttachmentEntry(ref, index)
+    const target: MailRef = {
+      accountId: payload.accountId,
+      folder: payload.folder,
+      uid: payload.uid,
+    }
+    const { itemId } = parseLargeAttachmentUrl(entry.url)
+    const existing = await stat(destination).catch(() => null)
+    if (existing?.isDirectory()) throw new Error('保存路径是目录')
+
+    const local = itemId
+      ? (await this.readableLargeAttachmentSaves(target)).get(itemId)
+      : undefined
+    let size: number
+    if (local && local.path === destination) {
+      size = local.size
+    } else if (local) {
+      try {
+        size = await copyToPath(local.path, destination)
+      } catch (error) {
+        this.backend.log(
+          `超大附件本地副本复制失败，改为重新下载：${describeError(error)}`,
+        )
+        size = await this.downloadLargeAttachmentTo(entry, destination)
+      }
+    } else {
+      size = await this.downloadLargeAttachmentTo(entry, destination)
+    }
+
+    await this.persistLargeAttachmentSave(
+      target,
+      itemId,
+      entry.filename,
+      size,
+      destination,
+    )
+    return { name: entry.filename, size }
+  }
+
+  /** 下载超大附件并原子写入指定路径。 */
+  private async downloadLargeAttachmentTo(
+    entry: LargeAttachment,
+    destination: string,
+  ): Promise<number> {
+    const source = await this.largeAttachmentSource(entry)
+    const data = await this.downloadLargeAttachment(source)
+    return writeBytesToPath(destination, data)
+  }
+
+  /** 页面与助手共用的条目解析：序号以正文超大附件列表为准。 */
+  private async largeAttachmentEntry(
+    ref: string,
+    index: number,
+  ): Promise<{ payload: EmailBodyPayload; entry: LargeAttachment }> {
+    const parsed = this.parseRef(ref)
+    if (parsed.type !== 'message') {
+      throw new Error('超大附件只能从单封邮件读取')
+    }
+    if (!Number.isInteger(index) || index < 0) {
+      throw new Error('超大附件序号不正确')
+    }
+    const payload = await this.payloadOf(ref)
+    const entries = payload.body.html
+      ? extractLargeAttachments(payload.body.html)
+      : []
+    const entry = entries[index]
+    if (!entry) throw new Error('超大附件不存在')
+    return { payload, entry }
+  }
+
+  /** 下载页 → 真实文件流地址与大小；正文文件名或服务商页面变化时都能兜住。 */
+  private async largeAttachmentSource(
+    entry: LargeAttachment,
+  ): Promise<{ url: string; size?: number }> {
+    const { validUrl, itemId } = parseLargeAttachmentUrl(entry.url)
+    if (!validUrl) throw new Error('超大附件链接不正确')
+    if (!itemId) throw new Error('超大附件链接不完整')
+
+    // 1. 正文里的文件名通常与网盘一致，直接构造可省一次下载页请求。
+    let url = largeAttachmentFileUrl(entry.filename, itemId)
+    let probe = await this.probeLargeAttachment(url)
+    if (!probe.ok) {
+      // 2. 服务端可能重命名过文件；以下载页脚本里的地址为准重试。
+      url = await this.resolveLargeAttachmentUrl(entry.url)
+      probe = await this.probeLargeAttachment(url)
+    }
+    if (!probe.ok) {
+      throw new Error('超大附件可能已过期或无法下载')
+    }
+    if (
+      probe.size !== undefined &&
+      probe.size > MAX_FETCH_LARGE_ATTACHMENT_BYTES
+    ) {
+      throw new Error(
+        `超大附件超过 ${MAX_FETCH_LARGE_ATTACHMENT_BYTES / 1024 / 1024} MB，未下载`,
+      )
+    }
+    return { url, ...(probe.size !== undefined ? { size: probe.size } : {}) }
+  }
+
+  private async probeLargeAttachment(
+    url: string,
+  ): Promise<{ ok: boolean; size?: number }> {
+    try {
+      const response = await fetch(url, {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers: { 'user-agent': LARGE_ATTACHMENT_UA },
+        signal: AbortSignal.timeout(ATTACHMENT_TIMEOUT_MS),
+      })
+      if (!response.ok || !isLargeAttachmentResponse(response)) {
+        return { ok: false }
+      }
+      const length = Number(response.headers.get('content-length'))
+      return {
+        ok: true,
+        ...(Number.isFinite(length) && length >= 0 ? { size: length } : {}),
+      }
+    } catch {
+      return { ok: false }
+    }
+  }
+
+  /** 下载页脚本：downloadUrl = "/attachment/gdown/<名>?itemid=" + encodeURIComponent(id)。 */
+  private async resolveLargeAttachmentUrl(
+    pageUrl: string,
+  ): Promise<string> {
+    const controller = new AbortController()
+    const timer = setTimeout(
+      () => controller.abort(),
+      ATTACHMENT_TIMEOUT_MS,
+    )
+    try {
+      const response = await fetch(pageUrl, {
+        redirect: 'follow',
+        headers: { 'user-agent': LARGE_ATTACHMENT_UA },
+        signal: controller.signal,
+      })
+      if (!response.ok) throw new Error('超大附件下载页不可用')
+      const text = await response.text()
+      if (text.length > MAX_LARGE_ATTACHMENT_PAGE_BYTES) {
+        throw new Error('超大附件下载页异常')
+      }
+      const match =
+        /var\s+downloadUrl\s*=\s*"([^"]+)"\s*\+\s*encodeURIComponent\("([^"]+)"\)/.exec(
+          text,
+        )
+      if (!match?.[1] || !match[2]) {
+        throw new Error('超大附件下载页结构已变化')
+      }
+      const base = new URL(match[1].replace(/\\\//g, '/'), pageUrl)
+      // 页面被篡改时也不能把请求引到第三方域名。
+      if (base.origin !== new URL(pageUrl).origin) {
+        throw new Error('超大附件下载页返回了异常地址')
+      }
+      return `${base.href}${encodeURIComponent(match[2].replace(/\\\//g, '/'))}`
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error('超大附件下载页请求超时')
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** 流式下载到临时文件并校验大小；超过读取上限立即中止。 */
+  private async downloadLargeAttachment(source: {
+    url: string
+    size?: number
+  }): Promise<Uint8Array> {
+    await ensureDirectory(this.backend.tempDir)
+    const temporary = join(
+      this.backend.tempDir,
+      `large-${randomUUID()}.part`,
+    )
+    const controller = new AbortController()
+    const timer = setTimeout(
+      () => controller.abort(),
+      LARGE_ATTACHMENT_TIMEOUT_MS,
+    )
+    let received = 0
+    try {
+      const response = await fetch(source.url, {
+        redirect: 'follow',
+        headers: { 'user-agent': LARGE_ATTACHMENT_UA },
+        signal: controller.signal,
+      })
+      if (!response.ok || !response.body) {
+        throw new Error('超大附件下载失败')
+      }
+      if (!isLargeAttachmentResponse(response)) {
+        throw new Error('超大附件可能已过期或无法下载')
+      }
+      const limit = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          received += chunk.byteLength
+          if (received > MAX_FETCH_LARGE_ATTACHMENT_BYTES) {
+            callback(
+              new Error(
+                `超大附件超过 ${MAX_FETCH_LARGE_ATTACHMENT_BYTES / 1024 / 1024} MB，未下载`,
+              ),
+            )
+            return
+          }
+          callback(null, chunk)
+        },
+      })
+      const stream = createWriteStream(temporary, {
+        flags: 'wx',
+        mode: 0o600,
+      })
+      await pipeline(
+        Readable.fromWeb(
+          response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+        ),
+        limit,
+        stream,
+        { signal: controller.signal },
+      )
+      const saved = await stat(temporary)
+      if (source.size !== undefined && saved.size !== source.size) {
+        throw new Error('超大附件下载不完整')
+      }
+      return await readFile(temporary)
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error('超大附件下载超时')
+      throw error
+    } finally {
+      clearTimeout(timer)
+      await unlink(temporary).catch(() => undefined)
+    }
+  }
+
+  /** 目标目录或工作区已有同名同大小文件时直接复用，避免重复下载。 */
+  private async existingLargeAttachment(
+    attachment: AttachmentMeta,
+    uid: number,
+    size: number | undefined,
+    configured: string | null,
+    ctx: FetchContext,
+  ): Promise<(FetchedFile & { size: number }) | null> {
+    if (size === undefined || size <= 0) return null
+    for (const candidate of attachmentNameCandidates(attachment, uid)) {
+      if (configured) {
+        const target = join(configured, candidate)
+        const found = await stat(target).catch(() => null)
+        if (found?.isFile() && found.size === size) {
+          return { path: target, ref: pathToFileURL(target).href, size }
+        }
+        continue
+      }
+      const found = await findWorkspaceFile(ctx, candidate)
+      if (found && found.size === size) {
+        return { path: fileURLToPath(found.ref), ref: found.ref, size }
+      }
+    }
+    return null
+  }
+
   /** 同一邮件同一 part 共享一次下载；key 带 uidValidity，避免 UID 复用。 */
   private fetchOneAttachment(
     summary: MessageRow,
@@ -898,7 +1432,21 @@ export class EmailTransport implements ResourceAdapter {
       uid: summary.uid,
     }
 
-    // 1. 原路径文件已丢失、但目录仍可用：写回用户上次保存的位置。
+    // 1. 用户设置的下载目录优先：设置变更后，即使索引里还留着旧的
+    //    saved_path，新下载也应落在当前设置的目录。写入失败直接报错，
+    //    不静默换到其他目录。
+    const configured = this.configuredAttachmentDir()
+    if (configured) {
+      const path = await this.downloadToDirectory(
+        summary,
+        attachment,
+        configured,
+      )
+      await this.markSaved(ref, attachment.part, path)
+      return { path, ref: pathToFileURL(path).href }
+    }
+
+    // 2. 未设置目录时，原路径文件已丢失但目录仍可用：写回上次保存的位置。
     //    文件本身仍存在（例如只是无读权限）时不要覆盖，交给后面的落点。
     if (savedPath && isAbsolute(savedPath)) {
       const existing = await stat(savedPath).catch(() => null)
@@ -909,22 +1457,10 @@ export class EmailTransport implements ResourceAdapter {
           return { path, ref: pathToFileURL(path).href }
         } catch (error) {
           this.backend.log(
-            `附件写回原路径失败，改用下载目录：${describeError(error)}`,
+            `附件写回原路径失败，改用默认目录：${describeError(error)}`,
           )
         }
       }
-    }
-
-    // 2. 用户设置的下载目录；写入失败直接报错，不静默换到工作区。
-    const configured = this.configuredAttachmentDir()
-    if (configured) {
-      const path = await this.downloadToDirectory(
-        summary,
-        attachment,
-        configured,
-      )
-      await this.markSaved(ref, attachment.part, path)
-      return { path, ref: pathToFileURL(path).href }
     }
 
     // 3. 默认：当前工作区 emailAttachment，经 ctx.fs / ctx.access 完成。
@@ -1163,6 +1699,48 @@ export class EmailTransport implements ResourceAdapter {
       if (row.savedPath) paths.set(row.part, row.savedPath)
     }
     return paths
+  }
+
+  /**
+   * 超大附件保存记录 → 可读副本。DB 读失败降级为空表：定位是只读
+   * 辅助路径，不能因为存储异常阻断 read。记录的 size 非零时严格比对
+   * 文件大小，被替换或截断的副本按未保存处理。
+   */
+  private async readableLargeAttachmentSaves(
+    ref: MailRef,
+  ): Promise<Map<string, { path: string; size: number }>> {
+    const saves = await this.backend.store
+      .listLargeAttachmentSaves(ref)
+      .catch((error: unknown) => {
+        this.backend.log(
+          `超大附件保存记录读取失败：${describeError(error)}`,
+        )
+        return []
+      })
+    const entries: Array<[string, { path: string; size: number }]> = []
+    for (const row of saves) {
+      const info = await readableFileInfo(row.savedPath)
+      if (!info) continue
+      if (row.size > 0 && info.size !== row.size) continue
+      entries.push([row.itemId, info])
+    }
+    return new Map(entries)
+  }
+
+  /** 保存记录写失败只记日志：文件已落盘，不能因记录问题回滚结果。 */
+  private async persistLargeAttachmentSave(
+    ref: MailRef,
+    itemId: string,
+    filename: string,
+    size: number,
+    savedPath: string,
+  ): Promise<void> {
+    if (!itemId) return
+    await this.backend.store
+      .setLargeAttachmentSaved({ ref, itemId, filename, size, savedPath })
+      .catch((error: unknown) => {
+        this.backend.log(`超大附件保存记录写入失败：${describeError(error)}`)
+      })
   }
 
   private configuredAttachmentDir(): string | null {
@@ -2085,6 +2663,7 @@ function readMessageItem(
   refs: Map<string, string>,
   page: ReadPage,
   images: ReadImageResult[],
+  largeSaves: Map<string, { path: string; size: number }>,
 ): Item {
   const ref = messageRef(payload.accountId, payload.folder, payload.uid)
   const attachments = payload.attachments.map((item) => {
@@ -2103,6 +2682,25 @@ function readMessageItem(
   const pending = attachments.filter(
     (item) => !item.inline && !item.ref,
   ).length
+  // 超大附件在服务商网盘，read 阶段不下载；只给序号、名称与展示大小，
+  // 已保存且文件可读时附真实大小与 file:// 引用；其余让助手按序号调用
+  // attachment.fetchLarge。下载地址是凭证，不能进入模型上下文。
+  const largeAttachments = payload.body.html
+    ? extractLargeAttachments(payload.body.html).map((item, index) => {
+        const { itemId } = parseLargeAttachmentUrl(item.url)
+        const saved = itemId ? largeSaves.get(itemId) : undefined
+        return {
+          index,
+          name: item.filename,
+          ...(item.sizeLabel ? { sizeLabel: item.sizeLabel } : {}),
+          ...(saved ? { size: saved.size } : {}),
+          ...(saved ? { ref: pathToFileURL(saved.path).href } : {}),
+        }
+      })
+    : []
+  // 只把没有可读副本的条目算作待下载；0 也输出，便于助手判断无需再调
+  // fetchLarge。
+  const pendingLarge = largeAttachments.filter((item) => !item.ref).length
   return {
     locator: ref,
     ref,
@@ -2128,6 +2726,12 @@ function readMessageItem(
       : {}),
     attachments,
     ...(pending > 0 ? { pendingAttachments: pending } : {}),
+    ...(largeAttachments.length > 0
+      ? {
+          largeAttachments,
+          pendingLargeAttachments: pendingLarge,
+        }
+      : {}),
   }
 }
 
@@ -2294,17 +2898,75 @@ async function readableAttachmentRefs(
   )
 }
 
-async function readableFilePath(
+/** 可读副本：绝对路径、普通文件、非空且当前用户可读。 */
+async function readableFileInfo(
   path: string | undefined,
-): Promise<string | null> {
+): Promise<{ path: string; size: number } | null> {
   if (!path || !isAbsolute(path)) return null
   const info = await stat(path).catch(() => null)
   if (!info?.isFile() || info.size === 0) return null
   try {
     await access(path, constants.R_OK)
-    return path
+    return { path, size: info.size }
   } catch {
     return null
+  }
+}
+
+async function readableFilePath(
+  path: string | undefined,
+): Promise<string | null> {
+  const info = await readableFileInfo(path)
+  return info ? info.path : null
+}
+
+/**
+ * 超大附件下载页 URL → 稳定身份（查询参数 id）。
+ * 正文静态、过期不变；解析失败时 validUrl 为 false，由调用方给文案。
+ */
+function parseLargeAttachmentUrl(url: string): {
+  validUrl: boolean
+  itemId: string
+} {
+  try {
+    return { validUrl: true, itemId: new URL(url).searchParams.get('id') ?? '' }
+  } catch {
+    return { validUrl: false, itemId: '' }
+  }
+}
+
+/** 字节原子写入指定路径：临时文件 + rename，避免留下半截文件。 */
+async function writeBytesToPath(
+  destination: string,
+  data: Uint8Array,
+): Promise<number> {
+  const existing = await stat(destination).catch(() => null)
+  if (existing?.isDirectory()) throw new Error('保存路径是目录')
+  const temporary = `${destination}.part-${randomBytes(6).toString('hex')}`
+  try {
+    await writeFile(temporary, data, { flag: 'wx', mode: 0o600 })
+    await rename(temporary, destination)
+    return data.byteLength
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined)
+    throw error
+  }
+}
+
+/** 本地副本原子复制到指定路径，返回复制后的实际大小。 */
+async function copyToPath(
+  source: string,
+  destination: string,
+): Promise<number> {
+  const temporary = `${destination}.part-${randomBytes(6).toString('hex')}`
+  try {
+    await copyFile(source, temporary, constants.COPYFILE_EXCL)
+    await rename(temporary, destination)
+    const copied = await stat(destination)
+    return copied.size
+  } catch (error) {
+    await unlink(temporary).catch(() => undefined)
+    throw error
   }
 }
 
@@ -2350,6 +3012,32 @@ function fetchedIssue(
     contentType: attachment.contentType,
     error,
   }
+}
+
+function largeAttachmentResult(
+  index: number,
+  attachment: AttachmentMeta,
+  size: number,
+  ref: string,
+): FetchLargeAttachmentsResult {
+  return {
+    attachments: [
+      {
+        index,
+        name: attachment.filename,
+        size,
+        contentType: attachment.contentType,
+        ref,
+      },
+    ],
+  }
+}
+
+/** 文件流响应带 Content-Disposition；HTML 登录/错误页没有。 */
+function isLargeAttachmentResponse(response: Response): boolean {
+  if (response.headers.get('content-disposition')) return true
+  const type = (response.headers.get('content-type') ?? '').toLowerCase()
+  return !type.startsWith('text/html')
 }
 
 /**

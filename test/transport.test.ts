@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  mkdir,
   mkdtemp,
+  readFile,
   readdir,
   rm,
   stat,
@@ -9,6 +11,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Readable } from 'node:stream'
 import type { PluginContext } from '@work-studio/sdk'
 import type { ImapFlow } from 'imapflow'
@@ -128,7 +131,7 @@ function connectionOf(client: FakeClient): ImapConnection {
 function setup(
   summary: MessageRow,
   seed?: (store: MemoryStore) => Promise<void>,
-  options?: { tempDir?: string },
+  options?: { tempDir?: string; attachmentDir?: string },
 ) {
   const store = new MemoryStore()
   const account = accountOf()
@@ -138,7 +141,7 @@ function setup(
     store,
     bodyCache: store,
     tempDir: options?.tempDir ?? '/tmp',
-    attachmentDir: () => '',
+    attachmentDir: () => options?.attachmentDir ?? '',
     accounts: () => [account],
     account(accountId) {
       return accountId === account.id ? account : null
@@ -1376,6 +1379,137 @@ test('附件下载：不传 part 时只处理普通附件，内嵌图保持随�
   )
 })
 
+test('附件下载：页面路径不套用助手单次预算，按 part 直接落盘', async () => {
+  const summary = summaryOf({
+    uid: 9,
+    hasAttachment: true,
+    attachments: [
+      {
+        part: '3',
+        filename: '大文件.bin',
+        contentType: 'application/octet-stream',
+        // 超过助手的单附件读取上限；页面下载不应被这个预算拦住。
+        size: 30 * 1024 * 1024,
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  const { client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('3', Buffer.from('实际内容'))
+
+  const { ctx, written } = fetchContextOf()
+  const ref = messageRef('acc-1', 'INBOX', 9)
+  // 助手路径仍按读取预算拒绝，保证 AI 上下文边界不变。
+  const agent = await transport.fetchAttachments(ref, '3', ctx)
+  assert.match(agent.attachments[0]?.error ?? '', /超过 25 MB/)
+  assert.deepEqual([...written.keys()], [])
+
+  // 页面「下载」只负责落盘，与助手共用同一目标目录。
+  const result = await transport.downloadAttachmentTo(ref, '3', ctx)
+  assert.equal(result.attachments.length, 1)
+  assert.equal(result.attachments[0]?.error, undefined)
+  assert.equal(result.attachments[0]?.name, '大文件.bin')
+  assert.equal(
+    result.attachments[0]?.ref,
+    'file:///workspace/emailAttachment/大文件.bin',
+  )
+  assert.deepEqual([...written.keys()], ['emailAttachment/大文件.bin'])
+})
+
+test('附件下载：用户设置的下载目录优先于旧的保存路径', async () => {
+  const summary = summaryOf({
+    uid: 11,
+    hasAttachment: true,
+    attachments: [
+      {
+        part: '3',
+        filename: '报告.xlsx',
+        contentType: 'application/octet-stream',
+        size: Buffer.byteLength('附件内容'),
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  const root = await mkdtemp(join(tmpdir(), 'email-dir-'))
+  const oldDir = join(root, 'old')
+  const configuredDir = join(root, 'configured')
+  const oldPath = join(oldDir, '报告.xlsx')
+  const expected = join(configuredDir, '报告.xlsx')
+  try {
+    await mkdir(oldDir)
+    const ref = messageRef('acc-1', 'INBOX', 11)
+    const mailRef = { accountId: 'acc-1', folder: 'INBOX', uid: 11 }
+    const { client, transport, seedTask, store } = setup(summary, undefined, {
+      attachmentDir: configuredDir,
+    })
+    await seedTask
+    client.parts.set('3', Buffer.from('附件内容'))
+    // 旧记录指向已丢失的文件，模拟用户之后修改了附件下载目录。
+    await store.setAttachmentSaved(mailRef, '3', oldPath)
+
+    const { ctx, written } = fetchContextOf()
+    const result = await transport.fetchAttachments(ref, '3', ctx)
+
+    assert.equal(result.attachments[0]?.error, undefined)
+    assert.equal(result.attachments[0]?.ref, pathToFileURL(expected).href)
+    assert.equal(await readFile(expected, 'utf8'), '附件内容')
+    const rows = await store.listAttachments(mailRef)
+    assert.equal(
+      rows.find((row) => row.part === '3')?.savedPath,
+      expected,
+    )
+    // 既不写工作区，也不写回旧目录。
+    assert.deepEqual([...written.keys()], [])
+    assert.equal(await stat(oldPath).catch(() => null), null)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('附件下载：未设置目录时丢失的旧副本写回原路径', async () => {
+  const summary = summaryOf({
+    uid: 12,
+    hasAttachment: true,
+    attachments: [
+      {
+        part: '3',
+        filename: '报告.xlsx',
+        contentType: 'application/octet-stream',
+        size: Buffer.byteLength('附件内容'),
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  const root = await mkdtemp(join(tmpdir(), 'email-dir-'))
+  const oldDir = join(root, 'old')
+  const oldPath = join(oldDir, '报告.xlsx')
+  try {
+    await mkdir(oldDir)
+    const ref = messageRef('acc-1', 'INBOX', 12)
+    const mailRef = { accountId: 'acc-1', folder: 'INBOX', uid: 12 }
+    const { client, transport, seedTask, store } = setup(summary)
+    await seedTask
+    client.parts.set('3', Buffer.from('附件内容'))
+    await store.setAttachmentSaved(mailRef, '3', oldPath)
+
+    const { ctx, written } = fetchContextOf()
+    const result = await transport.fetchAttachments(ref, '3', ctx)
+
+    assert.equal(result.attachments[0]?.ref, pathToFileURL(oldPath).href)
+    assert.equal(await readFile(oldPath, 'utf8'), '附件内容')
+    assert.deepEqual([...written.keys()], [])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 // ─── 本地草稿资源 ───────────────────────────────────────────────────
 
 function draftOf(overrides: Partial<DraftRow> = {}): DraftRow {
@@ -1602,4 +1736,277 @@ test('本地草稿：单次最多返回 6 张内嵌图，多余的标记为不�
   )
   assert.match(String(images[6]?.reason), /6 张图片上限/)
   assert.equal(items.filter((item) => item.type === 'image').length, 6)
+})
+
+// ─── 超大附件保存记录与免授权定位 ─────────────────────────────────
+
+/** 阿里企业邮超大附件正文块：标题 span + 下载页链接。 */
+function largeHtmlOf(
+  items: Array<{ id: string; name: string; size: string }>,
+): string {
+  return items
+    .map(
+      (item) =>
+        `<p><span title="${item.name}(${item.size})">${item.name}</span>` +
+        `<a href="https://work.aliyun.com/alimail/openLinks/downloadMimeMetaDiskBigAttach?id=${item.id}">进入下载页面</a></p>`,
+    )
+    .join('')
+}
+
+/** 直接写入正文缓存并标记已缓存，避免测试触发 IMAP 正文拉取。 */
+async function seedCachedHtml(
+  store: MemoryStore,
+  summary: MessageRow,
+  html: string,
+): Promise<void> {
+  const ref = {
+    accountId: summary.accountId,
+    folder: summary.folder,
+    uid: summary.uid,
+  }
+  await store.setBodyCache(ref, true, 10)
+  await store.write(ref, {
+    schema: 2,
+    uidValidity: summary.uidValidity,
+    text: '见附件',
+    html,
+    textTruncated: false,
+    htmlTruncated: false,
+    fetchedAt: Date.now(),
+  })
+}
+
+test('locate：只查本地状态，区分已保存、文件缺失与大小不符', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-locate-'))
+  try {
+    const ordinaryFile = join(tempDir, '报告.pdf')
+    const largeFile = join(tempDir, '包.zip')
+    await writeFile(ordinaryFile, 'PDFDATA')
+    await writeFile(largeFile, 'ZIPDATA')
+    const summary = summaryOf({
+      uid: 7,
+      bodyCached: true,
+      hasAttachment: true,
+      attachments: [
+        {
+          part: '2',
+          filename: '报告.pdf',
+          contentType: 'application/pdf',
+          size: 7,
+          encoding: 'base64',
+          disposition: 'attachment',
+          isInline: false,
+        },
+      ],
+    })
+    const { store, client, transport, seedTask } = setup(
+      summary,
+      async (target) => {
+        const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 7 }
+        await seedCachedHtml(
+          target,
+          summary,
+          largeHtmlOf([
+            { id: 'item-ok', name: '包.zip', size: '7KB' },
+            { id: 'item-missing', name: '缺失.zip', size: '1KB' },
+            { id: 'item-mismatch', name: '不符.zip', size: '2KB' },
+          ]),
+        )
+        await target.setAttachmentSaved(ref, '2', ordinaryFile)
+        await target.setLargeAttachmentSaved({
+          ref,
+          itemId: 'item-ok',
+          filename: '包.zip',
+          size: 7,
+          savedPath: largeFile,
+        })
+        await target.setLargeAttachmentSaved({
+          ref,
+          itemId: 'item-missing',
+          filename: '缺失.zip',
+          size: 5,
+          savedPath: join(tempDir, 'missing.zip'),
+        })
+        await target.setLargeAttachmentSaved({
+          ref,
+          itemId: 'item-mismatch',
+          filename: '不符.zip',
+          size: 999,
+          savedPath: largeFile,
+        })
+      },
+    )
+    await seedTask
+
+    const located = await transport.locateAttachments(
+      messageRef('acc-1', 'INBOX', 7),
+    )
+    // 纯本地：不产生任何 IMAP 请求。
+    assert.equal(client.calls.length, 0)
+    assert.equal(located.pendingAttachments, 0)
+    assert.equal(located.attachments[0]?.saved, true)
+    assert.equal(
+      located.attachments[0]?.ref,
+      pathToFileURL(ordinaryFile).href,
+    )
+    assert.deepEqual(
+      located.largeAttachments.map((item) => [
+        item.name,
+        item.saved,
+        item.size ?? null,
+      ]),
+      [
+        ['包.zip', true, 7],
+        ['缺失.zip', false, null],
+        ['不符.zip', false, null],
+      ],
+    )
+    assert.equal(located.pendingLargeAttachments, 2)
+    // 返回里不能出现服务商下载地址；本地路径只以 file:// 引用形式出现。
+    const serialized = JSON.stringify(located)
+    assert.ok(!serialized.includes('work.aliyun.com'))
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('read：超大附件返回可读 ref，待下载数只计没有副本的条目', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-read-large-'))
+  try {
+    const largeFile = join(tempDir, '包.zip')
+    await writeFile(largeFile, 'ZIPDATA')
+    const summary = summaryOf({ uid: 8, bodyCached: true })
+    const { store, transport, seedTask } = setup(summary, async (target) => {
+      const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 8 }
+      await seedCachedHtml(
+        target,
+        summary,
+        largeHtmlOf([
+          { id: 'item-ok', name: '包.zip', size: '7KB' },
+          { id: 'item-new', name: '新文件.zip', size: '1KB' },
+        ]),
+      )
+      await target.setLargeAttachmentSaved({
+        ref,
+        itemId: 'item-ok',
+        filename: '包.zip',
+        size: 7,
+        savedPath: largeFile,
+      })
+    })
+    await seedTask
+
+    const items = await transport.read(messageRef('acc-1', 'INBOX', 8))
+    assert.deepEqual(items[0]?.largeAttachments, [
+      {
+        index: 0,
+        name: '包.zip',
+        sizeLabel: '7KB',
+        size: 7,
+        ref: pathToFileURL(largeFile).href,
+      },
+      { index: 1, name: '新文件.zip', sizeLabel: '1KB' },
+    ])
+    assert.equal(items[0]?.pendingLargeAttachments, 1)
+
+    // 全部保存后 pending 仍输出，值为 0，助手据此不再调用 fetchLarge。
+    await store.setLargeAttachmentSaved({
+      ref: { accountId: 'acc-1', folder: 'INBOX', uid: 8 },
+      itemId: 'item-new',
+      filename: '新文件.zip',
+      size: 7,
+      savedPath: largeFile,
+    })
+    const again = await transport.read(messageRef('acc-1', 'INBOX', 8))
+    assert.equal(again[0]?.pendingLargeAttachments, 0)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('fetchLarge：保存记录可读时直接复用，不访问服务商', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-fetch-large-'))
+  const originalFetch = globalThis.fetch
+  let networkCalls = 0
+  globalThis.fetch = (async () => {
+    networkCalls += 1
+    throw new Error('不应访问网络')
+  }) as typeof fetch
+  try {
+    const largeFile = join(tempDir, '包.zip')
+    await writeFile(largeFile, 'ZIPDATA')
+    const summary = summaryOf({ uid: 9, bodyCached: true })
+    const { transport, seedTask } = setup(summary, async (target) => {
+      const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 9 }
+      await seedCachedHtml(
+        target,
+        summary,
+        largeHtmlOf([{ id: 'item-ok', name: '包.zip', size: '7KB' }]),
+      )
+      await target.setLargeAttachmentSaved({
+        ref,
+        itemId: 'item-ok',
+        filename: '包.zip',
+        size: 7,
+        savedPath: largeFile,
+      })
+    })
+    await seedTask
+
+    const result = await transport.fetchLargeAttachment(
+      messageRef('acc-1', 'INBOX', 9),
+      0,
+      fetchContextOf().ctx,
+    )
+    assert.equal(networkCalls, 0)
+    assert.equal(result.attachments[0]?.size, 7)
+    assert.equal(result.attachments[0]?.ref, pathToFileURL(largeFile).href)
+  } finally {
+    globalThis.fetch = originalFetch
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('saveLargeTo：优先复制本地副本并把新目标写回保存记录', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-save-large-'))
+  try {
+    const source = join(tempDir, '包.zip')
+    const destination = join(tempDir, '另存.zip')
+    await writeFile(source, 'ZIPDATA')
+    const summary = summaryOf({ uid: 10, bodyCached: true })
+    const { store, transport, seedTask } = setup(summary, async (target) => {
+      const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 10 }
+      await seedCachedHtml(
+        target,
+        summary,
+        largeHtmlOf([{ id: 'item-ok', name: '包.zip', size: '7KB' }]),
+      )
+      await target.setLargeAttachmentSaved({
+        ref,
+        itemId: 'item-ok',
+        filename: '包.zip',
+        size: 7,
+        savedPath: source,
+      })
+    })
+    await seedTask
+
+    const saved = await transport.saveLargeAttachmentTo(
+      messageRef('acc-1', 'INBOX', 10),
+      0,
+      destination,
+    )
+    assert.equal(saved.name, '包.zip')
+    assert.equal(saved.size, 7)
+    assert.equal(await readFile(destination, 'utf8'), 'ZIPDATA')
+    const records = await store.listLargeAttachmentSaves({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 10,
+    })
+    assert.equal(records[0]?.savedPath, destination)
+    assert.equal(records[0]?.size, 7)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
 })

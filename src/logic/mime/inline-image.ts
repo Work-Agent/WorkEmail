@@ -242,7 +242,8 @@ export function inlineImageName(
     : `${cleaned}.${extension}`
 }
 
-function attributeOf(tag: string, name: string): string | undefined {
+/** 从单个标签源码里取属性值；属性名必须以空白或标签开头。 */
+export function attributeOf(tag: string, name: string): string | undefined {
   // 属性名必须以空白开头：否则 `data-alimail-uploaded-src="true"` 会被
   // `\bsrc=` 当成 src，真正带 cid 的图片就被漏掉。
   const pattern = new RegExp(

@@ -189,6 +189,15 @@ export const mailApi = {
     }): Promise<{ saved: true; name: string; size: number }> {
       return pluginCall('mail.attachment.saveTo', input)
     },
+
+    /** 另存超大附件：逻辑层按序号从服务商下载后写入 save token。 */
+    saveLargeTo(input: {
+      ref: string
+      index: number
+      token: string
+    }): Promise<{ saved: true; name: string; size: number }> {
+      return pluginCall('mail.attachment.saveLargeTo', input)
+    },
   },
 
   /** 附件下载目录：空串表示默认（当前工作区 emailAttachment）。 */

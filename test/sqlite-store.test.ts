@@ -238,6 +238,69 @@ test('软删只写 deleted_at；expunge 级联附件并清理计数', async () =
   })
 })
 
+test('超大附件保存记录：UPSERT 覆盖，软删保留，硬删路径级联清理', async () => {
+  await withStore(async ({ store }) => {
+    await seedInbox(store)
+    for (const uid of [1, 2, 3]) {
+      await store.setLargeAttachmentSaved({
+        ref: refOf(uid),
+        itemId: `item-${uid}`,
+        filename: `file-${uid}.zip`,
+        size: 1024 * uid,
+        savedPath: `/downloads/file-${uid}.zip`,
+      })
+    }
+
+    // 同一 itemId 再次保存：覆盖旧路径与大小，不产生第二行。
+    await store.setLargeAttachmentSaved({
+      ref: refOf(1),
+      itemId: 'item-1',
+      filename: 'file-1.zip',
+      size: 4096,
+      savedPath: '/downloads/new-file-1.zip',
+    })
+    const first = await store.listLargeAttachmentSaves(refOf(1))
+    assert.equal(first.length, 1)
+    assert.equal(first[0]?.savedPath, '/downloads/new-file-1.zip')
+    assert.equal(first[0]?.size, 4096)
+
+    // 软删保留记录，恢复后仍能复用本地副本。
+    await store.removeMessages([refOf(1)], 'soft')
+    assert.equal((await store.listLargeAttachmentSaves(refOf(1))).length, 1)
+
+    // 消息 UPSERT 不删行，记录继续保留。
+    await store.applyFolderSync(
+      batchOf('acc-1', 'INBOX', [rowOf(1, { subject: '更新' }), rowOf(2)]),
+    )
+    assert.equal((await store.listLargeAttachmentSaves(refOf(1))).length, 1)
+
+    // removedUids / expunge / resetFolder / removeAccount 都级联清理。
+    await store.applyFolderSync(
+      batchOf('acc-1', 'INBOX', [], { removedUids: [2] }),
+    )
+    assert.equal((await store.listLargeAttachmentSaves(refOf(2))).length, 0)
+
+    await store.removeMessages([refOf(1)], 'expunge')
+    assert.equal((await store.listLargeAttachmentSaves(refOf(1))).length, 0)
+
+    await store.resetFolder('acc-1', 'INBOX', 200)
+    assert.equal((await store.listLargeAttachmentSaves(refOf(3))).length, 0)
+
+    await store.applyFolderSync(
+      batchOf('acc-1', 'INBOX', [rowOf(9)], { uidValidity: 200 }),
+    )
+    await store.setLargeAttachmentSaved({
+      ref: refOf(9),
+      itemId: 'item-9',
+      filename: 'file-9.zip',
+      size: 9,
+      savedPath: '/downloads/file-9.zip',
+    })
+    await store.removeAccount('acc-1')
+    assert.equal((await store.listLargeAttachmentSaves(refOf(9))).length, 0)
+  })
+})
+
 test('applyFolderSync 的 removedUids 删除本地行并更新计数', async () => {
   await withStore(async ({ store }) => {
     await seedInbox(store)
@@ -955,6 +1018,64 @@ test('v2 库升级到 v3 时重建 FTS，发件人与附件名可搜', async () 
       [2],
     )
     assert.ok((await readdir(dataDir)).includes('mail.db.bak-2'))
+    await store.close()
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('v3 库升级到 v4 只新增超大附件表，保留附件路径与搜索', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'email-sqlite-v4-'))
+  const open = async (): Promise<SqliteMailStore> => {
+    const store = new SqliteMailStore({ dataDir, workerUrl: WORKER_URL })
+    const cache = new BodyCache({ root: dataDir })
+    store.attachBodyCache(cache)
+    await store.init()
+    return store
+  }
+  try {
+    let store = await open()
+    await seedInbox(store)
+    await store.setBodyText(refOf(1), '升级前的正文')
+    await store.applyFolderSync(
+      batchOf('acc-1', 'INBOX', [
+        rowOf(2, {
+          hasAttachment: true,
+          attachmentCount: 1,
+          attachments: [
+            attachmentOf({ part: '2', filename: '升级附件.pdf' }),
+          ],
+        }),
+      ]),
+    )
+    await store.setAttachmentSaved(refOf(2), '2', '/downloads/升级附件.pdf')
+    await store.close()
+
+    // 模拟 v3 库：没有超大附件保存表，版本号回退。
+    const raw = new DatabaseSync(join(dataDir, 'mail.db'))
+    raw.exec('DROP TABLE large_attachment_saves')
+    raw.exec('PRAGMA user_version = 3')
+    raw.close()
+
+    store = await open()
+    assert.ok((await readdir(dataDir)).includes('mail.db.bak-3'))
+    // v3 → v4 不重建 FTS：原有搜索与附件保存路径都保留。
+    assert.deepEqual(await searchUids(store, '升级前的正文'), [1])
+    assert.deepEqual(await searchUids(store, '升级附件'), [2])
+    assert.equal(
+      (await store.listAttachments(refOf(2)))[0]?.savedPath,
+      '/downloads/升级附件.pdf',
+    )
+    await store.setLargeAttachmentSaved({
+      ref: refOf(2),
+      itemId: 'item-v4',
+      filename: '升级附件.pdf',
+      size: 2048,
+      savedPath: '/downloads/升级附件.pdf',
+    })
+    const rows = await store.listLargeAttachmentSaves(refOf(2))
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.itemId, 'item-v4')
     await store.close()
   } finally {
     await rm(dataDir, { recursive: true, force: true })

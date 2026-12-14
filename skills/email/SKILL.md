@@ -1,6 +1,6 @@
 ---
 name: email
-description: 读取工作区邮箱、新建/读取/删除本地草稿、读取附件、删除邮件。读邮件与本地草稿用 ls / read 的 email:// 资源（邮件也支持 grep）；正文按页返回，内嵌图随正文直接作为图片返回，附件元数据也随邮件返回，未保存的附件或指定 part 的内嵌图用 email.attachment.fetch 下载后再 read（首次执行需要用户授权）；写草稿用 email.drafts.compose；删除邮件用 email.mail.delete、删除本地草稿用 email.drafts.delete（每次执行都需要用户确认）。不能发送、移动或修改账号。
+description: 读取工作区邮箱、新建/读取/删除本地草稿、读取附件、删除邮件。读邮件与本地草稿用 ls / read 的 email:// 资源（邮件也支持 grep）；正文按页返回，内嵌图随正文直接作为图片返回，附件元数据也随邮件返回；读附件前先用 email.attachment.locate 查本地可读副本（只读、免授权、不下载），没有副本再用 email.attachment.fetch 下载；正文里的超大附件用 email.attachment.fetchLarge 按序号下载后再 read（fetch 与 fetchLarge 首次执行都需要用户授权）；写草稿用 email.drafts.compose；删除邮件用 email.mail.delete、删除本地草稿用 email.drafts.delete（每次执行都需要用户确认）。不能发送、移动或修改账号。
 ---
 
 ## 能做什么
@@ -10,13 +10,14 @@ description: 读取工作区邮箱、新建/读取/删除本地草稿、读取�
 | 列出账号、文件夹、邮件 | `ls email://`、`ls email://<account>`、`ls email://<account>/<folder>` |
 | 搜索邮件 | `grep email://<account>/<folder> <关键词>`；范围由 ref 决定，根为全部账号 |
 | 读取单封邮件 | `read email://<account>/<folder>/<uid>`，返回本页正文、内嵌图与附件元数据；正文超过一页时用 `nextOffset` 继续 |
-| 读取附件 | 先 `read` 邮件；无 `ref` 的附件用 `ws email/email attachment.fetch <邮件ref> --part <part>` 下载，再 `read` 返回的 `ref` |
+| 读取附件 | 先 `read` 邮件；有 `ref` 直接 `read`。不确定是否下载过时先 `ws email/email attachment.locate <邮件ref>` 查本地副本（只读、免授权、不下载）；仍无 `ref` 再用 `ws email/email attachment.fetch <邮件ref> --part <part>` 下载，再 `read` 返回的 `ref` |
+| 读取超大附件 | 先 `read` 邮件拿到 `largeAttachments[].index`；有 `ref` 直接 `read`，或先 `attachment.locate` 看 `saved`；无 `ref` 才用 `ws email/email attachment.fetchLarge <邮件ref> --index <序号>` 下载 |
 | 新建本地草稿 | `ws email/email drafts.compose email:// ...`；附件用 `--attachments` |
 | 列出/读取本地草稿 | `ls email://` 里的「本地草稿」目录；`ls email://drafts`、`read email://drafts/<id>` |
 | 删除本地草稿 | `ws email/email drafts.delete email:// --refs "<草稿引用>"`；每次都要用户确认 |
 | 删除邮件 | `ws email/email mail.delete email:// --refs "<邮件引用>"`；每次都要用户确认 |
 
-邮件插件只有 `email.drafts.compose`、`email.drafts.delete`、`email.attachment.fetch` 与 `email.mail.delete` 四条命令向助手开放。发送、标记、移动、账号设置等命令对助手不可见，也不要猜测地址去调用。`email.attachment.fetch` 首次执行会弹授权卡，用户可选仅本次、本会话或始终允许；两个删除命令每次执行都会弹卡，批准后才真正执行，并且不会留下常驻授权。
+邮件插件只有 `email.drafts.compose`、`email.drafts.delete`、`email.attachment.locate`、`email.attachment.fetch`、`email.attachment.fetchLarge` 与 `email.mail.delete` 六条命令向助手开放。发送、标记、移动、账号设置等命令对助手不可见，也不要猜测地址去调用。`email.attachment.locate` 只读本地状态，不下载、不访问网络，不需要授权卡；`email.attachment.fetch` 与 `email.attachment.fetchLarge` 首次执行会弹授权卡，用户可选仅本次、本会话或始终允许；两个删除命令每次执行都会弹卡，批准后才真正执行，并且不会留下常驻授权。
 
 ## 新建草稿
 
@@ -83,9 +84,16 @@ ws email/email drafts.compose email:// --account <account> --to "a@example.com" 
 
 - `inline: true` 是正文内嵌图，默认已随正文的图片条目返回，不需要下载；只有用户明确要求把某张内嵌图保存到本地时，才用 `attachment.fetch --part <part>` 下载（写入附件下载目录或工作区 `emailAttachment`）。
 - 有 `ref`：本地已有可读副本，直接 `read` 这个 `ref`。
-- 没有 `ref`：先下载，再读取返回的 `ref`。
+- 没有 `ref`，或上下文可能过期（会话恢复、文件可能被移动或删除）时：先调用 `email.attachment.locate`。它只查本地索引、正文缓存与已保存文件，不触发下载，也不需要授权：
+  - `attachments[]` 每项有 `saved`；`saved: true` 时带 `ref`，直接 `read`。
+  - `pendingAttachments` 是没有可读副本的普通附件数；`0` 表示无需下载。
+- `locate` 后仍无 `ref` 的附件才下载，再读取返回的 `ref`。
 
 ```text
+# 不确定是否已下载：先定位（只读，不弹授权卡）
+ws email/email attachment.locate email://<account>/<folder>/<uid>
+
+# 本地没有可读副本时才下载
 ws email/email attachment.fetch email://<account>/<folder>/<uid> --part 3
 
 # 保存正文里的内嵌图：part 取 attachments 中 inline: true 的条目
@@ -104,6 +112,29 @@ ws email/email attachment.fetch email://<account>/<folder>/<uid> --part 4
 - 回复用户时只提文件名，不要复述完整本地路径。
 - 授权卡被拒绝时，告知附件未读取，不要猜测或编造附件内容。
 - 单附件 ≤25 MB，单次合计 ≤40 MB，单次最多 20 个；附件多时按 `part` 逐个下载。
+
+## 读超大附件
+
+正文里的超大附件（目前来自阿里企业邮）存在服务商网盘，不在 `attachments` 里。`read` 邮件时如果存在，会返回 `largeAttachments`，每条有 `index`、`name` 和 `sizeLabel`（正文展示大小）；已保存且文件可读时还有 `size` 与 `ref`，直接用 `ref` `read`。`pendingLargeAttachments` 是还没有可读本地副本的条目数，`0` 表示无需下载。下载地址是临时凭证，不要向用户转述或自行拼接。
+
+不确定是否下载过时，先用 `email.attachment.locate` 看每个超大附件的 `saved`；`saved: false` 的才下载：
+
+```text
+ws email/email attachment.locate email://<account>/<folder>/<uid>
+ws email/email attachment.fetchLarge email://<account>/<folder>/<uid> --index 0
+```
+
+| 参数 | 说明 |
+| --- | --- |
+| 第 4 个位置参数 | 邮件引用，与 `read` 邮件时相同 |
+| `--index` | `largeAttachments[].index`，从 0 开始；不要自行猜测 |
+
+返回 `attachments` 数组，每条包含 `index`、`name`、`size`、`contentType` 与 `ref`。拿到 `ref` 后用 `read` 读取内容，规则与普通附件相同（`pdf` / `xlsx` 再调对应读取命令）。
+
+- 下载位置与普通附件相同：用户设置的附件下载目录，未设置时是当前工作区 `emailAttachment`。不要拼接或猜测路径。
+- 超大附件链接会过期，但已保存的本地副本不受影响；`fetchLarge` 会先查保存记录，命中时不访问网络。链接真正过期且没有本地副本时，如实告诉用户「链接可能已过期，需要在邮件页面用系统浏览器下载」，不要反复重试。
+- 单个超大附件读取上限 100 MB；超过时不下载，让用户自行在网页端下载。
+- 用户只问主题、发件人等元数据时不需要下载；要求总结或读取内容时必须处理。
 
 ## 删除邮件
 
@@ -158,6 +189,6 @@ ws email/email drafts.delete email:// --refs "email://drafts/<id1>,email://draft
 - 读邮件与本地草稿只返回本页正文、内嵌图（图片条目）、附件元数据（名称/大小/类型）与可读附件的 `file://` 引用；不要索取 HTML、原始 `.eml`、数据库或数据库路径。
 - 批量读取不等于批量展示：少量（1–2 封）阅读可以跟随打开详情页；一次最多打开 5 封，用户要求更多时先说明会拖慢界面并请其缩小范围或分批确认。
 - 密码、授权码与令牌不会暴露，也不要尝试读取。
-- 远程图片不会自动加载；附件不会自动下载，只有显式调用 `email.attachment.fetch` 并经用户授权后才下载（已保存且可读的附件直接给引用，不重复下载）。
+- 远程图片不会自动加载；附件与超大附件都不会自动下载，只有显式调用 `email.attachment.fetch` / `email.attachment.fetchLarge` 并经用户授权后才下载。已保存且可读的附件直接给引用，不重复下载；不确定时先用免授权的 `email.attachment.locate` 确认，避免为纯本地复用弹授权卡。
 - 不能添加工作区以外的文件，也不能发送或移动邮件。
 - 删除前必须让用户确认目标；即使授权卡已批准，也不要扩大删除范围。

@@ -17,6 +17,7 @@ import type {
   Cursor,
   FolderState,
   FolderSyncBatch,
+  LargeAttachmentSaveRow,
   MailQuery,
   MailRef,
   MailSummary,
@@ -37,6 +38,7 @@ export class MemoryStore implements MailStore, BodyCacheLike {
   readonly rows = new Map<string, MessageRow>()
   readonly bodies = new Map<string, CachedBody>()
   readonly saved = new Map<string, string>()
+  readonly largeSaves = new Map<string, LargeAttachmentSaveRow>()
 
   async init(): Promise<void> {}
   async close(): Promise<void> {}
@@ -89,8 +91,12 @@ export class MemoryStore implements MailStore, BodyCacheLike {
     })
     await this.upsertMessages(batch.messages)
     for (const uid of batch.removedUids) {
-      this.rows.delete(refKey({ accountId: batch.accountId, folder: batch.folder, uid }))
-      this.bodies.delete(refKey({ accountId: batch.accountId, folder: batch.folder, uid }))
+      const key = refKey({ accountId: batch.accountId, folder: batch.folder, uid })
+      this.rows.delete(key)
+      this.bodies.delete(key)
+      for (const saveKey of [...this.largeSaves.keys()]) {
+        if (saveKey.startsWith(`${key}\u0000`)) this.largeSaves.delete(saveKey)
+      }
     }
     this.recount(batch.accountId, batch.folder)
   }
@@ -306,8 +312,12 @@ export class MemoryStore implements MailStore, BodyCacheLike {
         const row = this.rows.get(refKey(ref))
         if (row) row.deletedAt = Date.now()
       } else {
-        this.rows.delete(refKey(ref))
-        this.bodies.delete(refKey(ref))
+        const key = refKey(ref)
+        this.rows.delete(key)
+        this.bodies.delete(key)
+        for (const saveKey of [...this.largeSaves.keys()]) {
+          if (saveKey.startsWith(`${key}\u0000`)) this.largeSaves.delete(saveKey)
+        }
       }
     }
     const touched = new Set(refs.map((ref) => `${ref.accountId}\u0000${ref.folder}`))
@@ -329,6 +339,10 @@ export class MemoryStore implements MailStore, BodyCacheLike {
         this.bodies.delete(key)
       }
     }
+    const prefix = `${accountId}\u0000${folder}\u0000`
+    for (const saveKey of [...this.largeSaves.keys()]) {
+      if (saveKey.startsWith(prefix)) this.largeSaves.delete(saveKey)
+    }
     this.folders.set(`${accountId}\u0000${folder}`, {
       accountId,
       name: folder,
@@ -348,6 +362,11 @@ export class MemoryStore implements MailStore, BodyCacheLike {
       if (key.startsWith(`${accountId}\u0000`)) {
         this.rows.delete(key)
         this.bodies.delete(key)
+      }
+    }
+    for (const saveKey of [...this.largeSaves.keys()]) {
+      if (saveKey.startsWith(`${accountId}\u0000`)) {
+        this.largeSaves.delete(saveKey)
       }
     }
   }
@@ -427,6 +446,35 @@ export class MemoryStore implements MailStore, BodyCacheLike {
     savedPath: string,
   ): Promise<void> {
     this.saved.set(`${refKey(ref)}\u0000${part}`, savedPath)
+  }
+
+  async listLargeAttachmentSaves(
+    ref: MailRef,
+  ): Promise<LargeAttachmentSaveRow[]> {
+    const prefix = `${refKey(ref)}\u0000`
+    return [...this.largeSaves.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, row]) => ({ ...row }))
+      .sort((a, b) => a.itemId.localeCompare(b.itemId))
+  }
+
+  async setLargeAttachmentSaved(input: {
+    ref: MailRef
+    itemId: string
+    filename: string
+    size: number
+    savedPath: string
+  }): Promise<void> {
+    this.largeSaves.set(`${refKey(input.ref)}\u0000${input.itemId}`, {
+      accountId: input.ref.accountId,
+      folder: input.ref.folder,
+      uid: input.ref.uid,
+      itemId: input.itemId,
+      filename: input.filename,
+      size: input.size,
+      savedPath: input.savedPath,
+      savedAt: Date.now(),
+    })
   }
 
   async stats(): Promise<StoreStats> {

@@ -453,6 +453,7 @@ async function setup(
     onListChanged?: EmailPageApiDeps['notifyListChanged']
     onDraftsChanged?: EmailPageApiDeps['notifyDraftsChanged']
     onOpenSelfPage?: EmailPageApiDeps['openSelfPage']
+    largeAttachment?: EmailPageApiDeps['largeAttachment']
   } = {},
 ): Promise<Harness> {
   const store = new MemoryStore()
@@ -503,6 +504,11 @@ async function setup(
     dataDir,
     tempDir,
     files,
+    largeAttachment: options.largeAttachment ?? {
+      saveTo: async () => {
+        throw new Error('测试未实现超大附件下载')
+      },
+    },
     settings,
     secrets,
     log: () => undefined,
@@ -1017,6 +1023,54 @@ test('mail.attachment.preview 返回 data URL，超限与类型不符拒绝', as
     )
   } finally {
     await cleanup(harness)
+  }
+})
+
+test('mail.attachment.saveLargeTo 校验序号与落点，下载交给 transport', async () => {
+  const calls: Array<{ ref: string; index: number; destination: string }> = []
+  const harness = await setup({
+    largeAttachment: {
+      async saveTo(ref, index, destination) {
+        calls.push({ ref, index, destination })
+        return { name: '超大文件.bin', size: 2048 }
+      },
+    },
+  })
+  const targetDir = await mkdtemp(join(tmpdir(), 'email-large-'))
+  try {
+    const target = join(targetDir, 'big.bin')
+    const result = (await harness.api['mail.attachment.saveLargeTo']!({
+      ref: REF,
+      index: 0,
+      token: harness.saveToken(target),
+    })) as { saved: boolean; name: string; size: number }
+
+    assert.deepEqual(result, { saved: true, name: '超大文件.bin', size: 2048 })
+    assert.deepEqual(calls, [{ ref: REF, index: 0, destination: target }])
+
+    await assert.rejects(
+      async () =>
+        harness.api['mail.attachment.saveLargeTo']!({
+          ref: REF,
+          index: -1,
+          token: harness.saveToken(join(targetDir, 'a.bin')),
+        }),
+      /序号不正确/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['mail.attachment.saveLargeTo']!({
+          ref: REF,
+          index: 1,
+          token: harness.saveToken(join(harness.dataDir, 'blocked.bin')),
+        }),
+      /不能保存到插件数据目录/,
+    )
+    // 校验失败时不应该触达下载。
+    assert.equal(calls.length, 1)
+  } finally {
+    await cleanup(harness)
+    await rm(targetDir, { recursive: true, force: true })
   }
 })
 

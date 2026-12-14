@@ -22,6 +22,8 @@ const AGENT_COMMANDS = new Map([
   ['email.drafts.compose', { maxGrant: undefined }],
   ['email.drafts.delete', { maxGrant: 'once' }],
   ['email.mail.delete', { maxGrant: 'once' }],
+  // 只读、纯本地：不下载、不访问网络，因此不需要授权卡。
+  ['email.attachment.locate', { maxGrant: undefined }],
 ])
 
 let failed = 0

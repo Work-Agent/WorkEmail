@@ -21,6 +21,7 @@ import type {
   Cursor,
   FolderState,
   FolderSyncBatch,
+  LargeAttachmentSaveRow,
   MailQuery,
   MailRef,
   MailSummary,
@@ -69,6 +70,8 @@ export type WorkerOp =
   | 'upsertAttachments'
   | 'listAttachments'
   | 'setAttachmentSaved'
+  | 'listLargeAttachmentSaves'
+  | 'setLargeAttachmentSaved'
   | 'stats'
   | 'contacts.list'
   | 'contacts.search'
@@ -96,7 +99,7 @@ export interface ApplyResult {
   resetRefs: MailRef[]
 }
 
-const SCHEMA_VERSION = 3
+const SCHEMA_VERSION = 4
 const MAX_BODY_TEXT_BYTES = 256 * 1024
 
 const DDL_V1 = `
@@ -243,6 +246,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 `
 
+// v4：超大附件保存记录。条目没有 MIME part，用下载页 URL 的 item_id
+// 作为稳定身份；外键挂邮件行，硬删除时级联清理。
+const DDL_V4 = `
+CREATE TABLE IF NOT EXISTS large_attachment_saves (
+  account_id TEXT NOT NULL,
+  folder     TEXT NOT NULL,
+  uid        INTEGER NOT NULL,
+  item_id    TEXT NOT NULL,
+  filename   TEXT,
+  size       INTEGER,
+  saved_path TEXT NOT NULL,
+  saved_at   INTEGER NOT NULL,
+  PRIMARY KEY (account_id, folder, uid, item_id),
+  FOREIGN KEY (account_id, folder, uid)
+    REFERENCES messages(account_id, folder, uid) ON DELETE CASCADE
+);
+`
+
 class CorruptDatabaseError extends Error {
   readonly corrupt = true
 }
@@ -299,11 +320,17 @@ function openDatabase(dbPath: string): void {
         opened.exec(DDL_V1)
         // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，单独兜底。
         ensureFolderColumns(opened)
-        // FTS5 不支持 ALTER TABLE ADD COLUMN；v2 → v3 增加了发件人与
-        // 附件名列，必须先删旧表再按新结构全量回填。
-        opened.exec('DROP TABLE IF EXISTS messages_fts')
-        opened.exec(DDL_V2)
-        rebuildSearchIndex(opened)
+        if (version < 3) {
+          // FTS5 不支持 ALTER TABLE ADD COLUMN；v2 → v3 增加了发件人与
+          // 附件名列，必须先删旧表再按新结构全量回填。
+          opened.exec('DROP TABLE IF EXISTS messages_fts')
+          opened.exec(DDL_V2)
+          rebuildSearchIndex(opened)
+        } else {
+          // v3 → v4 只新增超大附件保存表，不重建全文索引。
+          opened.exec(DDL_V2)
+        }
+        opened.exec(DDL_V4)
         opened.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
         opened.exec('COMMIT')
       } catch (error) {
@@ -320,6 +347,7 @@ function openDatabase(dbPath: string): void {
       ensureFolderColumns(opened)
       opened.exec(DDL_V2)
       ensureSearchIndex(opened)
+      opened.exec(DDL_V4)
     }
     db = opened
   } catch (error) {
@@ -574,6 +602,18 @@ function dispatch(message: WorkerRequest): unknown {
     case 'setAttachmentSaved':
       return setAttachmentSaved(
         message.payload as { ref: MailRef; part: string; savedPath: string },
+      )
+    case 'listLargeAttachmentSaves':
+      return listLargeAttachmentSaves(message.payload as MailRef)
+    case 'setLargeAttachmentSaved':
+      return setLargeAttachmentSaved(
+        message.payload as {
+          ref: MailRef
+          itemId: string
+          filename: string
+          size: number
+          savedPath: string
+        },
       )
     case 'stats':
       return stats()
@@ -1990,6 +2030,62 @@ function setAttachmentSaved(input: {
       input.ref.folder,
       input.ref.uid,
       input.part,
+    )
+  return null
+}
+
+function largeAttachmentSaveRowOf(
+  row: Record<string, unknown>,
+): LargeAttachmentSaveRow {
+  return {
+    accountId: str(row['account_id']),
+    folder: str(row['folder']),
+    uid: num(row['uid']),
+    itemId: str(row['item_id']),
+    filename: optionalStr(row['filename']) ?? '',
+    size: optionalNum(row['size']) ?? 0,
+    savedPath: str(row['saved_path']),
+    savedAt: num(row['saved_at']),
+  }
+}
+
+function listLargeAttachmentSaves(ref: MailRef): LargeAttachmentSaveRow[] {
+  return database()
+    .prepare(
+      `SELECT * FROM large_attachment_saves
+       WHERE account_id = ? AND folder = ? AND uid = ? ORDER BY item_id ASC`,
+    )
+    .all(ref.accountId, ref.folder, ref.uid)
+    .map(largeAttachmentSaveRowOf)
+}
+
+function setLargeAttachmentSaved(input: {
+  ref: MailRef
+  itemId: string
+  filename: string
+  size: number
+  savedPath: string
+}): null {
+  database()
+    .prepare(
+      `INSERT INTO large_attachment_saves (
+         account_id, folder, uid, item_id, filename, size, saved_path, saved_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_id, folder, uid, item_id) DO UPDATE SET
+         filename = excluded.filename,
+         size = excluded.size,
+         saved_path = excluded.saved_path,
+         saved_at = excluded.saved_at`,
+    )
+    .run(
+      input.ref.accountId,
+      input.ref.folder,
+      input.ref.uid,
+      input.itemId,
+      input.filename || null,
+      input.size,
+      input.savedPath,
+      Date.now(),
     )
   return null
 }

@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { BodyCacheLike } from './body-cache'
-import type { AttachmentRow, Cursor, FolderState, FolderSyncBatch, MailQuery, MailRef, MailSummary, MessageRow, Page, StoreStats } from './store'
+import type { AttachmentRow, Cursor, FolderState, FolderSyncBatch, LargeAttachmentSaveRow, MailQuery, MailRef, MailSummary, MessageRow, Page, StoreStats } from './store'
 import type { MailAccount } from '../../shared/types'
 import type {
   ApplyResult,
@@ -379,6 +379,25 @@ export class SqliteMailStore implements SqliteExecutor {
     })
   }
 
+  listLargeAttachmentSaves(
+    ref: MailRef,
+  ): Promise<LargeAttachmentSaveRow[]> {
+    return this.request<LargeAttachmentSaveRow[]>(
+      'listLargeAttachmentSaves',
+      ref,
+    )
+  }
+
+  setLargeAttachmentSaved(input: {
+    ref: MailRef
+    itemId: string
+    filename: string
+    size: number
+    savedPath: string
+  }): Promise<void> {
+    return this.request<void>('setLargeAttachmentSaved', input)
+  }
+
   async stats(): Promise<StoreStats> {
     const stats = await this.request<StoreStats>('stats', null)
     const bodyCacheBytes = this.bodyCache
@@ -602,6 +621,7 @@ export class SqliteMailStore implements SqliteExecutor {
       case 'setBodyText':
       case 'upsertAttachments':
       case 'setAttachmentSaved':
+      case 'setLargeAttachmentSaved':
       case 'upsertFolder':
       case 'contacts.save':
       case 'contacts.delete':

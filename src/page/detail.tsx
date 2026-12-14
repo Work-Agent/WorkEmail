@@ -75,6 +75,7 @@ import {
   isSmtpEnabled,
   type AccountInfo,
   type AttachmentMeta,
+  type LargeAttachment,
   type MailBodyView,
   type MailMessageMeta,
   type MailState,
@@ -93,6 +94,8 @@ interface EmailDetailData {
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]
+  /** 正文剥离出来的超大附件（目前为阿里企业邮）。 */
+  largeAttachments?: LargeAttachment[]
   truncated: boolean
   readOnly: true
 }
@@ -398,6 +401,7 @@ function DetailPage(): JSX.Element {
           inlineImagesOmitted: body.inlineImagesOmitted,
           attachments: body.attachments,
           remoteImages: body.remoteImages,
+          largeAttachments: body.largeAttachments ?? [],
           truncated: body.truncated,
           readOnly: true,
         })
@@ -652,6 +656,7 @@ function DetailPage(): JSX.Element {
   if (!data) return <div className="page-loading">正在加载邮件…</div>
 
   const attachments = data.attachments.filter((item) => !item.isInline)
+  const largeAttachments = data.largeAttachments ?? []
   const flagged = flags.includes('\\Flagged')
   const skippedImages = data.inlineImagesSkipped ?? []
   // 同一 cid 可能在正文里引用多次，按图片去重后再提示数量。
@@ -791,15 +796,32 @@ function DetailPage(): JSX.Element {
     }
   }
 
+  /**
+   * 保存对话框默认目录：用户设置的附件下载目录。未设置或读取失败时
+   * 返回空串，由宿主退回系统默认位置。
+   */
+  const saveDirectory = async (): Promise<string> => {
+    try {
+      return (await mailApi.attachmentDir.get()).dir.trim()
+    } catch {
+      return ''
+    }
+  }
+
   const saveItem = async (item: AttachmentAction): Promise<void> => {
     setBusy(`save:${item.part}`)
     try {
       // 插件页只拿宿主签发的一次性 save token；目标路径不出主进程。
+      // directory 只决定对话框默认位置，用户仍可改选。
+      const directory = await saveDirectory()
       const target = await hostCommand<{
         cancelled: boolean
         token?: string
         name?: string
-      }>('shell', 'native', 'saveFile', { name: item.filename })
+      }>('shell', 'native', 'saveFile', {
+        name: item.filename,
+        ...(directory ? { directory } : {}),
+      })
       if (target.cancelled || !target.token) return
       const saved = await mailApi.attachment.saveTo({
         ref: data.ref,
@@ -809,6 +831,44 @@ function DetailPage(): JSX.Element {
       showNotice('ok', `已保存「${saved.name || item.filename}」`)
     } catch (reason) {
       showNotice('danger', describeError(reason))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /**
+   * 保存超大附件：宿主弹保存对话框签一次性 save token，逻辑层优先
+   * 复用本地副本、否则从服务商下载后写入用户选择的位置。失败降级为
+   * 打开服务商下载页；用户取消对话框时直接返回，不提示也不兜底。
+   */
+  const saveLargeItem = async (
+    item: LargeAttachment,
+    index: number,
+  ): Promise<void> => {
+    setBusy(`large-save:${index}`)
+    try {
+      const directory = await saveDirectory()
+      const target = await hostCommand<{
+        cancelled: boolean
+        token?: string
+        name?: string
+      }>('shell', 'native', 'saveFile', {
+        name: item.filename,
+        ...(directory ? { directory } : {}),
+      })
+      if (target.cancelled || !target.token) return
+      const saved = await mailApi.attachment.saveLargeTo({
+        ref: data.ref,
+        index,
+        token: target.token,
+      })
+      showNotice('ok', `已保存「${saved.name || item.filename}」`)
+    } catch (reason) {
+      showNotice(
+        'warning',
+        `保存失败：${describeError(reason)}，改用网页下载`,
+      )
+      setPendingLink(item.url)
     } finally {
       setBusy(null)
     }
@@ -837,12 +897,14 @@ function DetailPage(): JSX.Element {
     if (!viewer) return
     setBusy('image-save')
     try {
+      const directory = await saveDirectory()
       const target = await hostCommand<{
         cancelled: boolean
         token?: string
         name?: string
       }>('shell', 'native', 'saveFile', {
         name: imageSaveName(viewer.name, viewer.src),
+        ...(directory ? { directory } : {}),
       })
       if (target.cancelled || !target.token) return
       const saved = viewer.contentId
@@ -1375,6 +1437,41 @@ function DetailPage(): JSX.Element {
             </div>
           )}
 
+          {largeAttachments.length > 0 && (
+            <section className="attachments">
+              <h2 className="attachments-title">
+                <Paperclip size={13} />
+                超大附件（{largeAttachments.length}）
+              </h2>
+              <ul className="attachment-list">
+                {largeAttachments.map((item, index) => (
+                  <li
+                    className="attachment-item"
+                    key={`${index}:${item.url}`}
+                  >
+                    <Paperclip size={13} />
+                    <span className="attachment-name" title={item.filename}>
+                      {item.filename}
+                    </span>
+                    {item.sizeLabel && (
+                      <span className="attachment-size">{item.sizeLabel}</span>
+                    )}
+                    <span className="attachment-actions">
+                      <button
+                        className="btn btn-ghost"
+                        disabled={busy !== null}
+                        onClick={() => void saveLargeItem(item, index)}
+                      >
+                        <FolderInput size={12} />
+                        {busy === `large-save:${index}` ? '保存中…' : '保存'}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           {attachments.length > 0 && (
             <section className="attachments">
               <h2 className="attachments-title">
@@ -1407,8 +1504,8 @@ function DetailPage(): JSX.Element {
                         disabled={busy !== null}
                         onClick={() => void saveItem(actionOf(item))}
                       >
-                        <Download size={12} />
-                        保存
+                        <FolderInput size={12} />
+                        {busy === `save:${item.part}` ? '保存中…' : '保存'}
                       </button>
                     </span>
                   </li>

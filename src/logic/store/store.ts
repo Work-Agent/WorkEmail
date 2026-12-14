@@ -107,6 +107,21 @@ export interface AttachmentRow extends AttachmentMeta {
   savedAt?: number
 }
 
+/**
+ * 超大附件保存记录：正文里的条目没有 MIME part，用下载页 URL 的
+ * item_id 作为稳定身份；记录随所属邮件级联清理。
+ */
+export interface LargeAttachmentSaveRow {
+  accountId: string
+  folder: string
+  uid: number
+  itemId: string
+  filename: string
+  size: number
+  savedPath: string
+  savedAt: number
+}
+
 /** 同步一批消息：同一事务内完成 folder 状态、消息、附件与计数更新。 */
 export interface FolderSyncBatch {
   accountId: string
@@ -233,6 +248,15 @@ export interface MailStore {
     part: string,
     savedPath: string,
   ): Promise<void>
+
+  listLargeAttachmentSaves(ref: MailRef): Promise<LargeAttachmentSaveRow[]>
+  setLargeAttachmentSaved(input: {
+    ref: MailRef
+    itemId: string
+    filename: string
+    size: number
+    savedPath: string
+  }): Promise<void>
 
   stats(): Promise<StoreStats>
 }

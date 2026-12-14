@@ -12,6 +12,9 @@ import type {
   BodySyncScope,
   EmailAddress,
   EmailInlineImageSkipped,
+  FetchLargeAttachmentsResult,
+  FetchedLargeAttachment,
+  LargeAttachment,
   MailHeader,
   PendingInlineImage,
   RemoteImage,
@@ -24,6 +27,9 @@ export type {
   BodySyncPlan,
   BodySyncProgress,
   BodySyncScope,
+  FetchLargeAttachmentsResult,
+  FetchedLargeAttachment,
+  LargeAttachment,
 }
 
 export { isSmtpEnabled } from '../../shared/types'
@@ -160,6 +166,8 @@ export interface MailBodyView {
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]
+  /** 正文剥离出来的超大附件；旧返回值可能没有这个字段。 */
+  largeAttachments?: LargeAttachment[]
   truncated: boolean
 }
 

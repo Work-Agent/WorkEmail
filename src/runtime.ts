@@ -134,6 +134,10 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     dataDir: scope.dataDir,
     tempDir: scope.tempDir,
     files,
+    largeAttachment: {
+      saveTo: (ref, index, destination) =>
+        transport.saveLargeAttachmentTo(ref, index, destination),
+    },
     settings,
     secrets,
     log: (message) => engine.log(message),

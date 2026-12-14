@@ -107,6 +107,7 @@ export const EMAIL_COMMANDS = {
   'mail.move': { summary: '移动邮件' },
   'mail.delete': { summary: '删除邮件' },
   'mail.attachment.saveTo': { summary: '另存附件' },
+  'mail.attachment.saveLargeTo': { summary: '另存超大附件' },
   'mail.attachment.export': { summary: '导出附件到插件临时区' },
   'mail.attachment.preview': { summary: '预览位图附件' },
   'mail.inlineImage.saveTo': { summary: '另存正文内嵌图片' },
@@ -195,6 +196,14 @@ export interface EmailPageApiDeps {
   tempDir: string
   /** 页面文件 token 与临时路径的互转。 */
   files: EmailFiles
+  /** 超大附件下载：与助手 attachment.fetchLarge 共用 transport。 */
+  largeAttachment: {
+    saveTo(
+      ref: string,
+      index: number,
+      destination: string,
+    ): Promise<{ name: string; size: number }>
+  }
   settings: {
     get<T>(key: string, fallback: T): Promise<T>
     set(key: string, value: unknown): Promise<void>
@@ -700,6 +709,36 @@ export function createEmailPageApi(
           })
       }
       return { saved: true, name: attachment.filename, size }
+    },
+
+    /**
+     * 另存超大附件：页面同样只拿 save token。超大附件不在本地缓存，
+     * 由 transport 按序号从服务商下载后原子写入目标路径。
+     */
+    'mail.attachment.saveLargeTo': async (input) => {
+      const raw = objectOf(input)
+      const ref = messageRefOf(raw['ref'])
+      const indexValue = raw['index']
+      const index = Number(indexValue)
+      if (
+        indexValue === undefined ||
+        indexValue === null ||
+        indexValue === '' ||
+        !Number.isInteger(index) ||
+        index < 0
+      ) {
+        throw new Error('超大附件序号不正确')
+      }
+      const destination = destinationOf(
+        deps.files.resolveWriteToken(requireText(raw['token'], '缺少保存目标')),
+        deps.dataDir,
+      )
+      const saved = await deps.largeAttachment.saveTo(
+        messageRef(ref.accountId, ref.folder, ref.uid),
+        index,
+        destination,
+      )
+      return { saved: true, name: saved.name, size: saved.size }
     },
 
     /**

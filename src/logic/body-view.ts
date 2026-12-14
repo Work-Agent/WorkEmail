@@ -8,6 +8,7 @@ import type {
   AttachmentMeta,
   EmailBodyPayload,
   EmailInlineImageSkipped,
+  LargeAttachment,
   MailHeader,
   PendingInlineImage,
   RemoteImage,
@@ -31,6 +32,8 @@ export interface EmailBodyView {
   inlineImagesOmitted: boolean
   attachments: AttachmentMeta[]
   remoteImages: RemoteImage[]
+  /** 从正文剥离的超大附件；没有时为空数组。 */
+  largeAttachments: LargeAttachment[]
   truncated: boolean
 }
 
@@ -51,6 +54,9 @@ export function bodyViewOf(
         inlineImagesSkipped: body.inlineImagesSkipped ?? [],
         ...(pending.length > 0 ? { inlineImagesPending: pending } : {}),
         markInlineCids: options.markInlineCids === true,
+        // 详情页/写信视图用结构化列表展示超大附件，正文里不再保留
+        // 服务商原始块（文件类型图标会被误当成远程图片）。
+        stripLargeAttachments: true,
       })
     : null
   const html = sanitized?.html || undefined
@@ -78,6 +84,7 @@ export function bodyViewOf(
       ? payload.attachments
       : [],
     remoteImages: sanitized?.remoteImages ?? [],
+    largeAttachments: sanitized?.largeAttachments ?? [],
     truncated: body.textTruncated === true || body.htmlTruncated === true,
   }
 }

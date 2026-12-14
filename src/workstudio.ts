@@ -304,6 +304,52 @@ commands['email.attachment.fetch'] = {
   },
 }
 
+// 助手定位附件：只读本地索引、正文缓存与已保存文件，不触发 IMAP 或
+// 服务商请求，因此不需要授权卡。助手先 locate 再决定是否 fetch，可以
+// 避免为已经下载过的附件再弹一次授权。
+commands['email.attachment.locate'] = {
+  summary: '检查邮件附件的本地可读副本并返回文件引用（只读，不下载）',
+  args: {},
+  expose: { agent: true },
+  run: async (input) => {
+    const ref = String(input.ref ?? '').trim()
+    if (!ref) throw new Error('缺少邮件引用')
+    return requireRuntime().transport.locateAttachments(ref)
+  },
+}
+
+// 页面「下载」普通附件：落点与助手 fetch 一致，但不套用助手的单次
+// 大小预算。只服务插件页面，不对助手开放。
+commands['email.attachment.download'] = {
+  summary: '下载单个邮件附件到附件下载目录并返回文件引用',
+  args: { part: { type: 'string' } },
+  expose: { agent: false },
+  run: async (input, ctx) => {
+    const ref = String(input.ref ?? '').trim()
+    if (!ref) throw new Error('缺少邮件引用')
+    const part = String(input['part'] ?? '').trim()
+    if (!part) throw new Error('缺少附件标识')
+    return requireRuntime().transport.downloadAttachmentTo(ref, part, ctx)
+  },
+}
+
+// 超大附件同样走 default 授权：助手首次调用弹卡；插件页面点击下载
+// 由用户操作直接触发，不额外弹卡。
+commands['email.attachment.fetchLarge'] = {
+  summary: '下载邮件正文中的超大附件并返回可读取的文件引用',
+  args: { index: { type: 'string' } },
+  expose: {},
+  run: async (input, ctx) => {
+    const ref = String(input.ref ?? '').trim()
+    if (!ref) throw new Error('缺少邮件引用')
+    const index = Number(input['index'])
+    if (!Number.isInteger(index) || index < 0) {
+      throw new Error('超大附件序号不正确')
+    }
+    return requireRuntime().transport.fetchLargeAttachment(ref, index, ctx)
+  },
+}
+
 export const workstudio = definePlugin({
   resources: {
     mail: createEmailAdapter(() => requireRuntime().transport),
