@@ -19,6 +19,10 @@ import {
   type Node as PMNode,
 } from '@tiptap/pm/model'
 import type { JSX } from 'react'
+import {
+  applyQuoteImageSources,
+  restoreQuoteImageCids,
+} from './quote-images'
 
 export interface EmailQuoteOptions {
   /** cid → data URL；仅本端渲染，不写入节点属性。 */
@@ -140,12 +144,16 @@ export const EmailQuote = Node.create<EmailQuoteOptions>({
   },
 })
 
-export const EmailQuoteEdit = Node.create({
+export const EmailQuoteEdit = Node.create<EmailQuoteOptions>({
   name: 'emailQuoteEdit',
   group: 'block',
   content: 'block+',
   defining: true,
   selectable: false,
+
+  addOptions() {
+    return { quoteImages: {} }
+  },
 
   addAttributes() {
     return quoteAttributes()
@@ -210,7 +218,7 @@ function EmailQuoteView({
               : '编辑引用内容（可能降低格式保真度）'
           }
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => enterQuoteEdit(editor, attrs.quoteId)}
+          onClick={() => enterQuoteEdit(editor, attrs.quoteId, images)}
         >
           编辑引用内容
         </button>
@@ -234,8 +242,10 @@ function EmailQuoteView({
 function EmailQuoteEditView({
   node,
   editor,
+  extension,
 }: NodeViewProps): JSX.Element {
   const attrs = node.attrs as QuoteAttrs
+  const images = (extension.options as EmailQuoteOptions).quoteImages ?? {}
   return (
     <NodeViewWrapper
       className="email-quote email-quote-editing"
@@ -250,7 +260,7 @@ function EmailQuoteEditView({
           className="email-quote-edit"
           data-quote-action=""
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => finishQuoteEdit(editor, attrs.quoteId, true)}
+          onClick={() => finishQuoteEdit(editor, attrs.quoteId, true, images)}
         >
           完成编辑
         </button>
@@ -259,7 +269,7 @@ function EmailQuoteEditView({
           className="email-quote-cancel"
           data-quote-action=""
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => finishQuoteEdit(editor, attrs.quoteId, false)}
+          onClick={() => finishQuoteEdit(editor, attrs.quoteId, false, images)}
         >
           取消
         </button>
@@ -339,7 +349,11 @@ function findNodeRange(
   return found
 }
 
-export function enterQuoteEdit(editor: Editor, quoteId: string): void {
+export function enterQuoteEdit(
+  editor: Editor,
+  quoteId: string,
+  images: Record<string, string> = {},
+): void {
   const editType = editor.schema.nodes['emailQuoteEdit']
   if (!editType) return
   const range = findNodeRange(editor.state.doc, 'emailQuote', quoteId)
@@ -349,6 +363,7 @@ export function enterQuoteEdit(editor: Editor, quoteId: string): void {
 
   const container = document.createElement('div')
   container.innerHTML = attrs.html
+  applyQuoteImageSources(container, images)
   const parsed = PMDOMParser.fromSchema(editor.schema).parse(container)
   const content =
     parsed.content.size > 0
@@ -375,6 +390,7 @@ export function finishQuoteEdit(
   editor: Editor,
   quoteId: string,
   save: boolean,
+  images: Record<string, string> = {},
 ): void {
   const quoteType = editor.schema.nodes['emailQuote']
   if (!quoteType) return
@@ -391,6 +407,7 @@ export function finishQuoteEdit(
         range.node.content,
       ),
     )
+    restoreQuoteImageCids(container, images)
     html = container.innerHTML
     edited = true
   }

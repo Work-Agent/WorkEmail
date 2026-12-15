@@ -46,6 +46,7 @@ import type {
   RemoteImage,
 } from '../shared/types'
 import {
+  closeCurrentTab,
   describeError,
   formatAddresses,
   formatDate,
@@ -54,6 +55,7 @@ import {
   pluginCall,
   setTabTitle,
 } from '../shared/page-client'
+import { isTrashFolder, isTrashFolderName } from '../shared/folders'
 import {
   INLINE_IMAGE_TYPES,
   normalizeContentId,
@@ -148,6 +150,80 @@ function applyRemoteImages(
     // 保留原始地址：图片查看器保存时交给逻辑层核对并取名称。
     image.setAttribute('data-remote-url', source)
     image.removeAttribute('data-remote-src')
+    changed = true
+  }
+  return changed ? parsed.body.innerHTML : html
+}
+
+/** 解析内联样式里的像素值（允许省略单位与 !important）。 */
+function stylePx(
+  style: string | null,
+  property: string,
+): number | undefined {
+  if (!style) return undefined
+  const match = new RegExp(
+    `(?:^|;)\\s*${property}\\s*:\\s*([^;]+)`,
+    'i',
+  ).exec(style)
+  const value = match?.[1]?.replace(/!\s*important/i, '').trim()
+  if (!value) return undefined
+  const px = /^(\d+(?:\.\d+)?)\s*(?:px)?$/i.exec(value)
+  if (!px) return undefined
+  const number = Number(px[1])
+  return Number.isFinite(number) && number > 0 ? number : undefined
+}
+
+function imageDimension(
+  image: Element,
+  attribute: 'width' | 'height',
+): number | undefined {
+  const raw = image.getAttribute(attribute)?.replace(/\s*px\s*$/i, '').trim()
+  if (raw) {
+    const number = Number(raw)
+    if (Number.isFinite(number) && number > 0) return number
+  }
+  return stylePx(image.getAttribute('style'), attribute)
+}
+
+function isCircularPlaceholder(image: Element): boolean {
+  const style = image.getAttribute('style') ?? ''
+  const match = /(?:^|;)\s*border-radius\s*:\s*([^;]+)/i.exec(style)
+  const value = match?.[1]?.replace(/!\s*important/i, '').trim()
+  return value === '50%'
+}
+
+/**
+ * 未加载的远程图片不能直接作为 <img> 占位：原图的固定宽高、
+ * border-radius:50% 会被浏览器作用到破损图片上，导致文字裁剪、圆形变形、
+ * 溢出表格单元格并覆盖相邻文字。这里把纯占位替换为 span，已加载图片不受影响。
+ */
+function prepareRemotePlaceholders(html: string): string {
+  if (!html.includes('data-remote-src')) return html
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  let changed = false
+  for (const image of parsed.querySelectorAll('img[data-remote-src]')) {
+    const width = imageDimension(image, 'width')
+    const height = imageDimension(image, 'height')
+    const compact =
+      width !== undefined &&
+      height !== undefined &&
+      (width <= 80 || height <= 40)
+    const alt = image.getAttribute('alt')?.trim() || '远程图片未加载'
+    const placeholder = parsed.createElement('span')
+    placeholder.setAttribute('class', 'email-remote-placeholder')
+    placeholder.setAttribute('data-remote-placeholder', 'true')
+    placeholder.setAttribute('role', 'img')
+    placeholder.setAttribute('aria-label', '远程图片未加载')
+    placeholder.setAttribute('title', '远程图片未加载')
+    if (compact) {
+      placeholder.setAttribute('data-remote-placeholder-size', 'compact')
+      placeholder.style.width = `${width}px`
+      placeholder.style.height = `${height}px`
+      if (isCircularPlaceholder(image)) placeholder.style.borderRadius = '50%'
+    } else {
+      placeholder.textContent = alt
+    }
+    image.replaceWith(placeholder)
     changed = true
   }
   return changed ? parsed.body.innerHTML : html
@@ -322,6 +398,8 @@ function DetailPage(): JSX.Element {
   const [moveOpen, setMoveOpen] = useState(false)
   const [folders, setFolders] = useState<Array<{ name: string }>>([])
   const [deleteOpen, setDeleteOpen] = useState(false)
+  // 当前邮件位于回收站时，删除即永久删除，弹窗文案与按钮需要区分。
+  const [inTrash, setInTrash] = useState(false)
   const [preview, setPreview] = useState<{
     name: string
     dataUrl: string
@@ -420,6 +498,36 @@ function DetailPage(): JSX.Element {
       .catch((reason: unknown) => {
         setError(describeError(reason))
       })
+  }, [ref])
+
+  // 回收站文件夹可能只靠 SPECIAL-USE 标志识别（名称未必叫 Trash），
+  // 名称匹配不上时再查一次本地文件夹信息。
+  useEffect(() => {
+    if (!ref) return
+    const parsed = parseEmailRef(ref)
+    if (parsed?.type !== 'message') return
+    if (isTrashFolderName(parsed.folder)) {
+      setInTrash(true)
+      return
+    }
+    let active = true
+    void pluginCall<{
+      folders: Record<
+        string,
+        Array<{ name: string; delimiter?: string; specialUse?: string }>
+      >
+    }>('mail.state')
+      .then((state) => {
+        if (!active) return
+        const folder = (state.folders[parsed.accountId] ?? []).find(
+          (item) => item.name === parsed.folder,
+        )
+        if (folder && isTrashFolder(folder)) setInTrash(true)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
   }, [ref])
 
   // 正文已显示后，逐张补齐首屏未拉取的内嵌图。两路并发：
@@ -620,11 +728,13 @@ function DetailPage(): JSX.Element {
 
   const srcDoc = useMemo(() => {
     if (!data?.html) return ''
-    const html = applyInlinePatches(
-      remoteData.size > 0
-        ? applyRemoteImages(data.html, remoteData)
-        : data.html,
-      inlinePatchesRef.current,
+    const html = prepareRemotePlaceholders(
+      applyInlinePatches(
+        remoteData.size > 0
+          ? applyRemoteImages(data.html, remoteData)
+          : data.html,
+        inlinePatchesRef.current,
+      ),
     )
     // 主题不在依赖里：切换主题由下面的 effect 发消息改 iframe 内样式表，
     // 避免 srcDoc 变化导致整篇邮件重载、引用块被打回折叠状态。
@@ -761,6 +871,8 @@ function DetailPage(): JSX.Element {
       } else {
         showNotice('ok', `已移动到「${folder}」`)
       }
+      // 邮件已不在当前文件夹，旧详情页作废；关闭当前标签。
+      void closeCurrentTab().catch(() => undefined)
     } catch (reason) {
       showNotice('danger', describeError(reason))
     } finally {
@@ -771,14 +883,7 @@ function DetailPage(): JSX.Element {
   const deleteMail = async (permanent: boolean): Promise<void> => {
     setBusy('delete')
     try {
-      const result = await pluginCall<{
-        deleted: number
-        permanent: boolean
-        folder?: string
-      }>('mail.delete', {
-        refs: [data.ref],
-        ...(permanent ? { permanent: true } : {}),
-      })
+      const result = await mailApi.remove([data.ref], permanent)
       setDeleteOpen(false)
       setInvalidated(true)
       showNotice(
@@ -789,6 +894,8 @@ function DetailPage(): JSX.Element {
             ? `邮件已移入「${result.folder}」`
             : '邮件已删除',
       )
+      // 邮件已被移动或删除，旧详情页作废；关闭当前标签。
+      void closeCurrentTab().catch(() => undefined)
     } catch (reason) {
       showNotice('danger', describeError(reason))
     } finally {
@@ -1187,10 +1294,14 @@ function DetailPage(): JSX.Element {
           <div className="link-dialog">
             <div className="link-title">
               <Trash2 size={14} />
-              <span>删除这封邮件？</span>
+              <span>
+                {inTrash ? '永久删除这封邮件？' : '删除这封邮件？'}
+              </span>
             </div>
             <div className="link-url">
-              删除后可在回收站中找回；永久删除不可恢复。
+              {inTrash
+                ? '这封邮件已在回收站中，删除后将永久删除，不可恢复。'
+                : '删除后可在回收站中找回；永久删除不可恢复。'}
             </div>
             <div className="link-actions">
               <button
@@ -1199,20 +1310,32 @@ function DetailPage(): JSX.Element {
               >
                 取消
               </button>
-              <button
-                className="btn btn-danger"
-                disabled={busy !== null}
-                onClick={() => void deleteMail(true)}
-              >
-                永久删除
-              </button>
-              <button
-                className="btn btn-primary"
-                disabled={busy !== null}
-                onClick={() => void deleteMail(false)}
-              >
-                {busy === 'delete' ? '删除中…' : '删除'}
-              </button>
+              {inTrash ? (
+                <button
+                  className="btn btn-danger"
+                  disabled={busy !== null}
+                  onClick={() => void deleteMail(true)}
+                >
+                  {busy === 'delete' ? '删除中…' : '永久删除'}
+                </button>
+              ) : (
+                <>
+                  <button
+                    className="btn btn-danger"
+                    disabled={busy !== null}
+                    onClick={() => void deleteMail(true)}
+                  >
+                    永久删除
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    disabled={busy !== null}
+                    onClick={() => void deleteMail(false)}
+                  >
+                    {busy === 'delete' ? '删除中…' : '删除'}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -1970,7 +2093,12 @@ body {
   word-break: break-word;
   overflow-wrap: anywhere;
 }
-.mail-root { min-width: 0; max-width: 100%; }
+.mail-root {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px;
+}
 a { color: #4f6bed; }
 /* 邮件常带固定 width/height 内联样式，必须用 !important 才能等比缩放。 */
 img { max-width: 100% !important; height: auto !important; }
@@ -1981,16 +2109,47 @@ img[src^="data:image/"]:hover {
   outline-offset: 2px;
 }
 img[data-inline-state], img[data-remote-src] {
+  box-sizing: border-box !important;
+  display: inline-block !important;
+  max-width: 100% !important;
+  min-width: min(120px, 100%);
+  min-height: 28px;
+  padding: 6px 10px;
+  border: 1px dashed #d4d4d8;
+  border-radius: 6px !important;
+  background: #f4f4f5;
+  color: #71717a;
+  font-size: 12px;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.email-remote-placeholder {
+  box-sizing: border-box;
   display: inline-block;
   max-width: 100%;
-  min-width: 120px;
+  min-width: min(120px, 100%);
   min-height: 28px;
   padding: 6px 10px;
   border: 1px dashed #d4d4d8;
   border-radius: 6px;
-  background: #f4f4f5;
+  background-color: #f4f4f5;
   color: #71717a;
   font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.email-remote-placeholder[data-remote-placeholder-size="compact"] {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%2371717a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Crect%20x='3'%20y='4'%20width='18'%20height='16'%20rx='2'/%3E%3Ccircle%20cx='8.5'%20cy='9.5'%20r='1.5'/%3E%3Cpath%20d='M21%2016l-5-5L5%2020'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 55% 55%;
 }
 /* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
 img[data-inline-state="over_budget"],
@@ -2059,7 +2218,13 @@ body {
  * 整体反色再旋转色相：白底黑字变成黑底白字，红/绿/蓝等色相基本保持；
  * 图片再反转一次恢复原色。
  */
-.mail-root { min-width: 0; max-width: 100%; filter: invert(1) hue-rotate(180deg); }
+.mail-root {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px;
+  filter: invert(1) hue-rotate(180deg);
+}
 .mail-root img { filter: invert(1) hue-rotate(180deg); }
 a { color: #8ea2ff; }
 img { max-width: 100% !important; height: auto !important; }
@@ -2070,16 +2235,51 @@ img[src^="data:image/"]:hover {
   outline-offset: 2px;
 }
 img[data-inline-state], img[data-remote-src] {
+  box-sizing: border-box !important;
+  display: inline-block !important;
+  max-width: 100% !important;
+  min-width: min(120px, 100%);
+  min-height: 28px;
+  padding: 6px 10px;
+  border: 1px dashed #333536;
+  border-radius: 6px !important;
+  background: #252829;
+  color: #71717a;
+  font-size: 12px;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.email-remote-placeholder {
+  box-sizing: border-box;
   display: inline-block;
   max-width: 100%;
-  min-width: 120px;
+  min-width: min(120px, 100%);
   min-height: 28px;
   padding: 6px 10px;
   border: 1px dashed #333536;
   border-radius: 6px;
-  background: #252829;
+  background-color: #252829;
   color: #71717a;
   font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  overflow: hidden;
+}
+/* 与 img 一样抵消 .mail-root 的反色滤镜，保留上面为暗色主题定义的颜色。 */
+.mail-root .email-remote-placeholder {
+  filter: invert(1) hue-rotate(180deg);
+}
+.email-remote-placeholder[data-remote-placeholder-size="compact"] {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Crect%20x='3'%20y='4'%20width='18'%20height='16'%20rx='2'/%3E%3Ccircle%20cx='8.5'%20cy='9.5'%20r='1.5'/%3E%3Cpath%20d='M21%2016l-5-5L5%2020'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 55% 55%;
 }
 /* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
 img[data-inline-state="over_budget"],

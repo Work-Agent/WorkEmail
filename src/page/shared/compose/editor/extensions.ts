@@ -18,6 +18,7 @@ import { Placeholder } from '@tiptap/extension-placeholder'
 import { Image } from '@tiptap/extension-image'
 import { Table, TableRow } from '@tiptap/extension-table'
 import { EmailQuote, EmailQuoteEdit } from './EmailQuote'
+import { RemoteImage } from './RemoteImage'
 import { MailTableCell, MailTableHeader } from './table'
 
 export interface ComposeExtensionOptions {
@@ -89,9 +90,12 @@ export function buildComposeExtensions(
         style: 'max-width:100%;height:auto;',
       },
     }),
+    RemoteImage,
     EmailQuote.configure({
       quoteImages: options.quoteImages ?? {},
     }),
-    EmailQuoteEdit,
+    EmailQuoteEdit.configure({
+      quoteImages: options.quoteImages ?? {},
+    }),
   ]
 }

@@ -859,13 +859,15 @@ export function App(): JSX.Element {
         current.filter((row) => row.ref !== item.ref),
       )
       await loadState()
+      const done = result.permanent
+        ? '邮件已永久删除'
+        : result.folder
+          ? `邮件已移入「${result.folder}」`
+          : '邮件已删除'
       if (result.warning) {
-        showNotice(
-          'warning',
-          `邮件已移入回收站，但后续同步失败：${result.warning}`,
-        )
+        showNotice('warning', `${done}，但后续同步失败：${result.warning}`)
       } else {
-        showNotice('ok', '邮件已移入回收站')
+        showNotice('ok', done)
       }
     } catch (cause) {
       showNotice('error', `删除失败：${describeError(cause)}`)

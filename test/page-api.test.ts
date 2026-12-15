@@ -733,7 +733,8 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
       permanent: boolean
     }
     assert.equal(result.deleted, 1)
-    assert.equal(result.permanent, false)
+    // 无回收站时实际执行了永久删除，返回值需如实标记，页面才能正确提示。
+    assert.equal(result.permanent, true)
     // 无回收站：服务器 STORE \Deleted + EXPUNGE，本地随后硬删。
     assert.deepEqual(soft.connection.client.deletes, ['1'])
     assert.equal(soft.connection.client.closes, 1)
@@ -790,6 +791,48 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
     ])
   } finally {
     await cleanup(permanent)
+  }
+})
+
+test('mail.delete 从回收站删除时永久删除，不移动到其他回收站文件夹', async () => {
+  const trashRef = messageRef('acc-1', 'Trash', 1)
+  const harness = await setup({
+    rows: [summaryOf({ folder: 'Trash' })],
+    folders: [
+      folderState('Trash'),
+      { ...folderState('Deleted Items'), specialUse: '\\Trash' },
+    ],
+  })
+  try {
+    const result = (await harness.api['mail.delete']!({
+      refs: [trashRef],
+    })) as { deleted: number; permanent: boolean; folder?: string }
+    assert.equal(result.deleted, 1)
+    assert.equal(result.permanent, true)
+    assert.equal(result.folder, undefined)
+    assert.deepEqual(harness.connection.client.deletes, ['1'])
+    assert.equal(harness.connection.client.moves.length, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.delete 支持按 SPECIAL-USE 识别非标准命名的回收站文件夹', async () => {
+  const harness = await setup({
+    folders: [
+      { ...folderState('Remove Me'), specialUse: '\\Trash' },
+    ],
+  })
+  try {
+    const result = (await harness.api['mail.delete']!({ refs: [REF] })) as {
+      folder?: string
+    }
+    assert.equal(result.folder, 'Remove Me')
+    assert.deepEqual(harness.connection.client.moves, [
+      { range: '1', destination: 'Remove Me' },
+    ])
+  } finally {
+    await cleanup(harness)
   }
 })
 

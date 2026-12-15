@@ -32,6 +32,10 @@ import type {
   MailAccount,
 } from '../shared/types'
 import { ATTACHMENT_DIR_KEY, isSmtpEnabled } from '../shared/types'
+import {
+  isTrashFolder,
+  isTrashFolderName,
+} from '../shared/folders'
 import { accountDirName, type BodyCacheLike } from './store/body-cache'
 import type {
   FolderState,
@@ -155,8 +159,6 @@ const MAX_SEARCH_TEXT = 500
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
 const MAX_REMOTE_BATCH = 20
 const REMOTE_CONCURRENCY = 4
-const TRASH_PATTERN =
-  /^(trash|deleted|deleted messages|deleted items|bin|已删除|已删除邮件|回收站|垃圾箱)$/i
 
 /** `mail:changed` 事件的触发原因；不含邮件内容。 */
 export type EmailListChangeReason =
@@ -662,7 +664,13 @@ export function createEmailPageApi(
         'soft',
       )
 
-      if (permanent) {
+      // 已在回收站里删除就是永久删除：不能因为还有同名的其他回收站文件夹
+      // 又把它“移动”过去。
+      const sourceFolder = folders.find((folder) => folder.name === source)
+      const sourceIsTrash = sourceFolder
+        ? isTrashFolder(sourceFolder)
+        : isTrashFolderName(source)
+      if (permanent || sourceIsTrash) {
         await deletePermanently(deps, targets)
         notifyMessagesChanged(deps, targets)
         return { deleted: targets.length, permanent: true }
@@ -682,10 +690,11 @@ export function createEmailPageApi(
         }
       }
 
-      // 没有回收站：服务器上 STORE \Deleted + EXPUNGE；本地随后硬删。
+      // 没有回收站（或从回收站本身删除）：服务器上 STORE \Deleted + EXPUNGE；
+      // 本地随后硬删。实际已无法找回，按永久删除返回给页面提示。
       await deletePermanently(deps, targets)
       notifyMessagesChanged(deps, targets)
-      return { deleted: targets.length, permanent: false }
+      return { deleted: targets.length, permanent: true }
     },
 
     'mail.attachment.saveTo': async (input) => {
@@ -1731,7 +1740,7 @@ function trashFolderOf(
 ): string | null {
   for (const folder of folders) {
     if (folder.name === source) continue
-    if (TRASH_PATTERN.test(folder.name)) return folder.name
+    if (isTrashFolder(folder)) return folder.name
   }
   return null
 }

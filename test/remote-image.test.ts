@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  isAllowedRemoteImageType,
   loadRemoteImage,
   MAX_REMOTE_URL_LENGTH,
 } from '../src/logic/remote-image'
@@ -52,4 +53,14 @@ test('远程图片拒绝环回、私网、链路本地与 IPv6 本地地址', as
 test('远程图片拒绝过长地址', async () => {
   const url = `https://example.com/${'a'.repeat(MAX_REMOTE_URL_LENGTH)}`
   await assert.rejects(() => loadRemoteImage(url), /地址过长/)
+})
+
+test('远程图片允许未知二进制声明，由字节校验真实格式', () => {
+  assert.equal(isAllowedRemoteImageType('application/octet-stream'), true)
+  assert.equal(isAllowedRemoteImageType('binary/octet-stream'), true)
+  assert.equal(isAllowedRemoteImageType(''), true)
+  assert.equal(isAllowedRemoteImageType('image/jpeg'), true)
+  assert.equal(isAllowedRemoteImageType('image/x-ms-bmp'), true)
+  assert.equal(isAllowedRemoteImageType('text/html'), false)
+  assert.equal(isAllowedRemoteImageType('image/svg+xml'), false)
 })

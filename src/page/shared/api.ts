@@ -157,7 +157,9 @@ export const mailApi = {
     folder?: string
     warning?: string
   }> {
-    return pluginCall('mail.delete', { refs, permanent })
+    // 命令契约的 refs 是逗号分隔字符串（助手 CLI 同款入口），
+    // 命令层会拆分并校验数量，再交给 page-api 按数组处理。
+    return pluginCall('mail.delete', { refs: refs.join(','), permanent })
   },
 
   folders(accountId: string): Promise<FolderInfo[]> {
@@ -326,7 +328,10 @@ export const mailApi = {
     },
 
     remove(id: string): Promise<unknown> {
-      return pluginCall('drafts.delete', { id })
+      // 命令契约必填 refs（email://drafts/<id>），与助手删除共用入口。
+      return pluginCall('drafts.delete', {
+        refs: `email://drafts/${encodeURIComponent(id)}`,
+      })
     },
   },
 }

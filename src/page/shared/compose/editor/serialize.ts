@@ -35,8 +35,12 @@ function serializeBlock(node: PMNode, editor: Editor): string {
   }
   if (node.type.name === 'emailQuoteEdit') {
     // 发送时仍停留在编辑态：去掉包装，内容按普通节点序列化。
+    // 仍需还原远程图 data-remote-src 并清理编辑器内部属性。
     const attrs = node.attrs as QuoteAttributes
-    return quoteShell(attrs.header ?? '', serializeContentHtml(node, editor))
+    return quoteShell(
+      attrs.header ?? '',
+      cleanQuoteHtml(serializeContentHtml(node, editor)),
+    )
   }
   return serializeNodeHtml(node, editor)
 }

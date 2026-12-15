@@ -12,6 +12,7 @@ import { BlockList, isIP } from 'node:net'
 import { checkImage } from './mime/image-check'
 import {
   INLINE_IMAGE_TYPES,
+  isUnknownImageType,
   normalizeImageType,
 } from './mime/inline-image'
 
@@ -100,8 +101,8 @@ async function fetchImage(target: Target, redirectsLeft: number): Promise<Fetche
     throw new Error(`图片服务器返回 ${status}`)
   }
 
-  const declared = mediaTypeOf(response.headers['content-type'])
-  if (!declared || !INLINE_IMAGE_TYPES.has(normalizeImageType(declared))) {
+  const declared = mediaTypeOf(response.headers['content-type']) ?? ''
+  if (!isAllowedRemoteImageType(declared)) {
     response.resume()
     throw new Error('图片类型不受支持')
   }
@@ -252,6 +253,18 @@ function collect(response: IncomingMessage): Promise<Buffer> {
     })
     response.on('aborted', () => fail(new Error('图片下载中断')))
   })
+}
+
+/**
+ * 允许的响应声明类型。
+ *
+ * 很多 CDN 把图片标成 application/octet-stream（甚至不返回 Content-Type），
+ * 这类未知二进制交给 checkImage 按 magic bytes 校验；其余声明仍必须是
+ * 位图白名单，避免把明显不是图片的响应当成图片读取。
+ */
+export function isAllowedRemoteImageType(value: string): boolean {
+  if (isUnknownImageType(value)) return true
+  return INLINE_IMAGE_TYPES.has(normalizeImageType(value))
 }
 
 function mediaTypeOf(value: string | string[] | undefined): string | null {

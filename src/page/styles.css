@@ -2202,6 +2202,41 @@ select {
   outline-offset: 2px;
 }
 
+/* 引用编辑态里的远程图片：只显示占位符，不加载网络图片。 */
+.compose-editor-body .email-remote-placeholder {
+  box-sizing: border-box;
+  display: inline-block;
+  max-width: 100%;
+  min-width: min(120px, 100%);
+  min-height: 28px;
+  padding: 6px 10px;
+  overflow: hidden;
+  border: 1px dashed var(--biz-border);
+  border-radius: 6px;
+  background-color: var(--biz-surface-2);
+  color: var(--biz-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  white-space: normal;
+}
+
+.compose-editor-body .email-remote-placeholder.is-compact {
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%20fill='none'%20stroke='%2371717a'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Crect%20x='3'%20y='4'%20width='18'%20height='16'%20rx='2'/%3E%3Ccircle%20cx='8.5'%20cy='9.5'%20r='1.5'/%3E%3Cpath%20d='M21%2016l-5-5L5%2020'/%3E%3C/svg%3E");
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 55% 55%;
+}
+
+.compose-editor-body .email-remote-placeholder.ProseMirror-selectednode {
+  outline: 2px solid var(--biz-accent);
+  outline-offset: 2px;
+}
+
 /* TipTap 图片缩放：外层收紧到图片实际宽度，右下角手柄悬停/选中时显示。 */
 .compose-editor-body [data-resize-container] {
   max-width: 100%;

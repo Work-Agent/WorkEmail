@@ -59,6 +59,16 @@ export async function setTabTitle(title: string): Promise<void> {
   await hostCommand('shell', `${workspaceId}/views`, 'title', { title })
 }
 
+/**
+ * 请求宿主关闭当前页面标签；独立浏览器预览时没有工作区，静默跳过。
+ * 宿主按页面来源锁定当前视图，页面无需知道自己的视图 id。
+ */
+export async function closeCurrentTab(): Promise<void> {
+  const workspaceId = workStudioBridge()?.workspaceId
+  if (!workspaceId) return
+  await hostCommand('shell', `${workspaceId}/views`, 'closeSelf')
+}
+
 /** 用户拖放 / 选择的 File → 宿主导入 token。 */
 export function fileTokenOf(file: File): Promise<FileToken> {
   return bridgeOrThrow().fileToken(file)
