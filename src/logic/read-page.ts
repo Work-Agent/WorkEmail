@@ -1,9 +1,11 @@
-// ─── 助手阅读流：正文分页与内嵌图占位 ──────────────────────────────
+// ─── 助手阅读流：正文分页与图片占位 ────────────────────────────────
 //
 // 资源 read 与详情页共用同一份正文缓存，但阅读流需要两件详情页不需要的
 // 东西：图片在正文中的位置，以及把长正文切成模型能一次读完的页。
 // 这里产出带短占位（`[[图片 N]]`）的文本；图片是否可加载只作为提示，
 // 不据此从正文里删掉占位——宁可多读一次，也不误伤内容图。
+// 远程图片同样编号：下载由传输层通过安全代理按页完成，隐藏追踪像素
+// 则在编号前直接跳过，不占位也不触发请求。
 //
 // offset 始终表示正文（含占位字符）的位移，与图片分页无关；图片跟随其
 // 在正文中的位置进入同一页。每页先到先切：正文到 4000 字或第 7 张不同
@@ -22,17 +24,22 @@ import {
   selectInlineImages,
   type InlineCandidate,
 } from './mime/inline-image'
+import { isHiddenTrackingImage } from './mime/sanitize'
+import { MAX_REMOTE_URL_LENGTH } from './remote-image'
 
 /** 单页正文字符上限（含占位字符）。 */
 export const MAX_READ_TEXT = 4000
 /** 单页图片上限，与宿主一次 read 最多带回的图像数一致。 */
 export const MAX_READ_IMAGES = 6
 
-/** 阅读流中的一张内嵌图；index 与正文占位一一对应。 */
+/** 阅读流中的一张图片；index 与正文占位一一对应。 */
 export interface ReadImage {
   /** 1 起，按正文首次出现顺序编号。 */
   index: number
+  /** 内嵌图的内容 ID；远程图片为空字符串。 */
   contentId: string
+  /** 远程图片原始地址；内嵌图不设置。 */
+  remoteUrl?: string
   contentType?: string
   size?: number
   alt?: string
@@ -91,6 +98,7 @@ export function buildReadText(
 
   const images: ReadImage[] = []
   const byCid = new Map<string, ReadImage>()
+  const byRemote = new Map<string, ReadImage>()
 
   const imageOf = (contentId: string, alt?: string): ReadImage => {
     const key = contentId.toLowerCase()
@@ -112,12 +120,25 @@ export function buildReadText(
     return image
   }
 
+  const remoteImageOf = (url: string, alt?: string): ReadImage => {
+    const existing = byRemote.get(url)
+    if (existing) {
+      if (!existing.alt && alt) existing.alt = alt
+      return existing
+    }
+    const image = describeRemoteImage(url, alt)
+    image.index = images.length + 1
+    images.push(image)
+    byRemote.set(url, image)
+    return image
+  }
+
   // 编号在 formatter 中按正文实际遍历顺序分配：脚本、注释里出现的
   // cid 不会占号，正文里的 `[[图片 N]]` 与图片清单一对应。
   const text = htmlToText(body.html, {
     wordwrap: false,
     formatters: {
-      emailReadImage: formatterOf(imageOf),
+      emailReadImage: formatterOf(imageOf, remoteImageOf),
     },
     selectors: [
       { selector: 'a', options: { ignoreHref: true } },
@@ -143,12 +164,15 @@ type ImgFormatter = (
   formatOptions: Record<string, unknown>,
 ) => void
 
-/** `<img>` → 短占位；cid 图带编号，远程图与 data: 图只说明未加载。 */
+/** `<img>` → 短占位；cid 图与远程图都带编号，data: 等只说明未加载。 */
 function formatterOf(
   imageOf: (contentId: string, alt?: string) => ReadImage,
+  remoteImageOf: (url: string, alt?: string) => ReadImage,
 ): ImgFormatter {
   return (elem, _walk, builder) => {
     const attribs = elem.attribs ?? {}
+    // 1×1/隐藏追踪像素与清洗规则一致：不编号、不输出占位。
+    if (isHiddenTrackingImage(attribs)) return
     const src = (attribs['src'] ?? '').trim()
     if (/^cid:/i.test(src)) {
       const contentId = normalizeContentId(src.slice(4))
@@ -158,12 +182,54 @@ function formatterOf(
         return
       }
     }
-    if (/^https?:/i.test(src)) {
-      // 远程图默认不加载：阅读流不替用户确认外链请求。
-      builder.addInline('[[远程图片未加载]]')
+    const remoteSrc = /^https?:/i.test(src)
+      ? src
+      : (attribs['data-remote-src'] ?? '').trim()
+    if (/^https?:/i.test(remoteSrc)) {
+      const image = remoteImageOf(remoteSrc, cleanAlt(attribs['alt']))
+      builder.addInline(`[[图片 ${image.index}]]`)
       return
     }
     if (src) builder.addInline('[[图片未加载]]')
+  }
+}
+
+function describeRemoteImage(url: string, alt: string | undefined): ReadImage {
+  const problem = remoteImageProblem(url)
+  return {
+    index: 0,
+    contentId: '',
+    remoteUrl: url,
+    ...(alt ? { alt } : {}),
+    loadable: problem === undefined,
+    ...(problem ? { reason: problem } : {}),
+  }
+}
+
+/** 远程图地址的静态校验；网络层仍会按安全代理规则再做逐跳校验。 */
+function remoteImageProblem(url: string): string | undefined {
+  if (url.length > MAX_REMOTE_URL_LENGTH) return '远程图片地址过长，未发送'
+  try {
+    const parsed = new URL(url)
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return '远程图片地址无效，未发送'
+    }
+    if (
+      parsed.port &&
+      !(
+        (parsed.protocol === 'http:' && parsed.port === '80') ||
+        (parsed.protocol === 'https:' && parsed.port === '443')
+      )
+    ) {
+      return '远程图片地址不受支持，未发送'
+    }
+    return undefined
+  } catch {
+    return '远程图片地址无效，未发送'
   }
 }
 

@@ -3,7 +3,8 @@
 // 页面传来的 URL 只是“想加载哪些图”，真正的 allowlist 由正文清洗结果
 // 决定。下载只允许 http/https 的 80/443，解析后固定 IP 连接以阻断 DNS
 // rebinding，逐跳校验重定向，拒绝内网/环回/链路本地地址；响应必须是
-// 允许的位图类型且真实字节与声明一致。结果只以 data URL 返回，不落盘。
+// 允许的位图类型且真实字节与声明一致。下载器本身不落盘，只把 data URL
+// 返回给调用方，由页面/传输层按缓存策略写入本地缓存。
 
 import { lookup } from 'node:dns/promises'
 import { request as httpRequest, type IncomingMessage } from 'node:http'

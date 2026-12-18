@@ -33,6 +33,7 @@ import {
   formatAddressList,
   isValidEmailAddress,
   parseAddressText,
+  serializeAddressList,
 } from './compose'
 import {
   RichTextEditor,
@@ -573,7 +574,8 @@ interface AddressInputProps {
 
 /**
  * 地址输入：已确认的地址显示为卡片，输入框只保留正在编辑的片段。
- * 回车/逗号/分号把片段收成卡片；不合规地址留在输入框并提示。
+ * 只有回车把片段收成卡片，姓名里的逗号/分号原样保留；
+ * 不合规地址标红，发送/保存时再统一拦截。
  */
 function AddressInput({
   label,
@@ -601,7 +603,7 @@ function AddressInput({
     setDraft('')
   }, [value])
 
-  const token = draft.split(/[,;，；\n]/).pop()?.trim() ?? ''
+  const token = draft.trim()
   useEffect(() => {
     if (!focused || disabled || !token) {
       setSuggestions([])
@@ -630,15 +632,15 @@ function AddressInput({
     (item) => !known.has(item.email.toLowerCase()),
   )
 
-  /** 已确认卡片 + 输入中的片段拼回页面使用的字符串。 */
+  /** 已确认卡片 + 输入中的片段拼回页面使用的字符串（一行一个地址）。 */
   function emit(nextChips: EmailAddress[], nextDraft: string): void {
     setChips(nextChips)
     setDraft(nextDraft)
     const pending = nextDraft.trim()
-    const confirmed = formatAddressList(nextChips)
+    const confirmed = serializeAddressList(nextChips)
     const next = pending
       ? confirmed
-        ? `${confirmed}, ${pending}`
+        ? `${confirmed}\n${pending}`
         : pending
       : confirmed
     emitted.current = next
@@ -684,11 +686,7 @@ function AddressInput({
 
   function handleChange(next: string): void {
     onError?.('')
-    // 逗号/分号/换行等价于回车：先收下前面完整的地址。
-    if (/[,;，；\n]$/.test(next)) {
-      commit(next.slice(0, -1))
-      return
-    }
+    // 只把回车当分隔符；逗号/分号保留在输入里，姓名里的标点不会被拆开。
     emit(chips, next)
   }
 
@@ -789,7 +787,7 @@ function AddressInput({
           placeholder={
             chips.length === 0
               ? '姓名 <name@example.com>，回车确认'
-              : '继续添加…'
+              : '按回车继续添加…'
           }
           onChange={(event) => handleChange(event.target.value)}
           onFocus={() => setFocused(true)}

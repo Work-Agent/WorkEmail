@@ -16,7 +16,7 @@ test('旧缓存回填：HTML-only 邮件从 cache 生成正文，不访问 IMAP'
   await store.write(
     { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
     {
-      schema: 2,
+      schema: 3,
       uidValidity: 100,
       text: '',
       html: '<p>旧的 HTML 正文</p>',
@@ -50,7 +50,7 @@ test('缓存缺失或 HTML 无文本时保留空正文，不反复重试', async
   await store.write(
     { accountId: 'acc-1', folder: 'INBOX', uid: 2 },
     {
-      schema: 2,
+      schema: 3,
       uidValidity: 100,
       text: '',
       html: '<p></p>',

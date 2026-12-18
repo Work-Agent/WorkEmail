@@ -38,7 +38,7 @@ class FakeSecrets {
 /** 正文缓存文件的最小合法内容；写入后供核对逻辑确认文件存在。 */
 function cachedBodyOf(text: string): CachedBody {
   return {
-    schema: 2,
+    schema: 3,
     uidValidity: 100,
     text,
     textTruncated: false,

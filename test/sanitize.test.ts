@@ -70,13 +70,31 @@ test('远程图片占位保留原 alt，缺失时补默认文案', () => {
   assert.ok(result.html.includes('alt="图表"'))
 })
 
-test('远程图片去重且最多保留 100 条', () => {
+test('远程图片去重且不限制数量', () => {
   const images = Array.from(
     { length: 105 },
     (_, index) => `<img src="https://cdn.example/${index}.png">`,
   )
   const result = sanitize(`${images.join('')}<img src="https://cdn.example/0.png">`)
-  assert.equal(result.remoteImages.length, 100)
+  assert.equal(result.remoteImages.length, 105)
+})
+
+test('1×1 与隐藏追踪像素被整体移除，不进入远程图片清单', () => {
+  const html = [
+    '<p>a<img src="https://track.example/open.gif" width="1" height="1" style="width:1px;height:1px">b</p>',
+    '<img src="https://track.example/display.gif" style="display:none">',
+    '<img src="https://track.example/visibility.gif" style="visibility: hidden">',
+    '<img src="https://track.example/opacity.gif" style="opacity:0">',
+    '<img src="https://track.example/hidden.gif" hidden>',
+    '<img src="https://cdn.example/photo.png" width="1" height="1" style="width:200px;height:100px" alt="封面">',
+  ].join('')
+  const result = sanitize(html)
+  assert.ok(result.html.includes('<p>ab</p>'))
+  assert.ok(!result.html.includes('track.example'))
+  assert.ok(result.html.includes('data-remote-src="https://cdn.example/photo.png"'))
+  assert.deepEqual(result.remoteImages, [
+    { src: 'https://cdn.example/photo.png', alt: '封面' },
+  ])
 })
 
 test('cid 命中转 data URL；未命中生成占位并标记 inlineImagesOmitted', () => {

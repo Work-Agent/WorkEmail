@@ -60,6 +60,8 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
   const local = new LocalStore(store)
   // 正文缓存不按容量淘汰：磁盘占用随邮件增长，由删除账号/文件夹时清理。
   const bodyCache = new BodyCache({ root: scope.dataDir })
+  // 先完成旧正文/图片缓存迁移，再启动同步与对账，避免已缓存正文被误判缺失。
+  await bodyCache.init()
   store.attachBodyCache(bodyCache)
 
   // 引擎与旧组合根使用同一套设置/密钥接口；scope 是同步内存视图，
@@ -155,6 +157,11 @@ async function createRuntime(scope: PluginScope): Promise<EmailRuntime> {
     openSelfPage: async (input) => {
       if (!scope.pages) throw new Error('宿主未提供页面打开能力')
       await scope.pages.open(input)
+    },
+    // 助手回复时详情页已打开的话宿主只激活标签、不更新 URL，
+    // 需要插件事件通知页面立即取回复请求并弹出浮窗。
+    notifyReplyRequested: (event) => {
+      scope.events.emit('mail:reply', event)
     },
   })
 

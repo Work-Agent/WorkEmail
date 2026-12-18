@@ -45,9 +45,15 @@ interface AgentCommandPolicy {
 
 /** 一次删除的助手上限：邮件与本地草稿共用，与宿主授权卡的目标上限一致。 */
 const MAX_AGENT_DELETE_REFS = 20
+/** 一次星标操作的助手上限：限制单次改动数量与命令行长度。 */
+const MAX_AGENT_FLAG_REFS = 20
+/** 联系人搜索词长度上限，与页面 API 保持一致。 */
+const MAX_AGENT_CONTACT_SEARCH_TEXT = 500
+/** 单次联系人搜索返回上限，与页面 API 保持一致。 */
+const MAX_AGENT_CONTACT_LIMIT = 50
 
-// 助手只开放「写本地草稿」「读附件」「删除邮件与本地草稿」：发送、移动、
-// 账号修改等继续关闭。
+// 助手只开放「写本地草稿与回复」「搜索联系人」「星标」「读附件」「删除邮件与本地草稿」：
+// 发送、移动、账号修改等继续关闭。
 // 命令行只能传字符串，因此地址用逗号分隔、正文走 text/html 字段。
 // 删除是破坏性操作：每次执行都要用户确认（maxGrant: once），不会留下常驻授权。
 const AGENT_COMMAND_POLICY: Record<string, AgentCommandPolicy> = {
@@ -66,6 +72,47 @@ const AGENT_COMMAND_POLICY: Record<string, AgentCommandPolicy> = {
       attachments: { type: 'string' },
       // 正文内嵌图片：工作区图片地址，正文用 <img src="inline:N"> 占位。
       inlineImages: { type: 'string' },
+    },
+    expose: { agent: true },
+  },
+  // 助手回复：只在详情页弹出与界面一致的回复浮窗并预填内容，
+  // 不发送、不提前落草稿，因此不需要授权卡。
+  'drafts.reply': {
+    args: {
+      // 缺省单封回复；replyAll 为全部回复。
+      mode: {
+        type: 'string',
+        enum: ['reply', 'replyAll'],
+        default: 'reply',
+      },
+      // body 是回复正文主参数；text 同义；富文本用 html。
+      body: { type: 'string' },
+      text: { type: 'string' },
+      html: { type: 'string' },
+    },
+    expose: { agent: true },
+  },
+  // 联系人只读搜索：供写邮件前按姓名或邮箱查收件人地址。
+  // 不开放新增、修改、删除联系人；只读本地库，不需要授权卡。
+  'contacts.search': {
+    args: {
+      // 搜索词（匹配姓名或邮箱）；也可直接放在第 4 个位置参数。
+      text: { type: 'string' },
+      // 可选：只搜索该账号的联系人（同时包含全局联系人）；账号 id 或 email://<account>。
+      account: { type: 'string' },
+      // 可选：返回数量上限，缺省 20，最大 50。
+      limit: { type: 'number' },
+    },
+    expose: { agent: true },
+  },
+  // 星标只改邮件的 \Flagged 标记，不发送、不移动，因此不需要授权卡。
+  // 单封可把邮件引用放在第 4 个位置参数；多封用 --refs 传入。
+  'mail.markFlagged': {
+    args: {
+      // 邮件引用，逗号或换行分隔；一次最多 MAX_AGENT_FLAG_REFS 封。
+      refs: { type: 'string', display: 'ref' },
+      // 缺省加星标；false 取消星标。
+      flagged: { type: 'boolean', default: true },
     },
     expose: { agent: true },
   },
@@ -201,6 +248,113 @@ function attachmentNameOf(url: string): string {
 }
 
 /**
+ * 助手联系人搜索入参：搜索词用 --text 指定，第 4 个位置参数固定传 email://；
+ * 页面调用携带 accountId/text/limit，这里统一为页面 API 字段并校验边界，
+ * 避免空查询或超长关键词落到存储层。
+ */
+export function contactsSearchInputOf(
+  input: PluginCommandInput,
+): PluginCommandInput {
+  const textValue = input['text']
+  let text: string
+  if (
+    textValue === undefined ||
+    textValue === null ||
+    (typeof textValue === 'string' && textValue.trim() === '')
+  ) {
+    let ref = typeof input.ref === 'string' ? input.ref.trim() : ''
+    if (!ref || /^email:\/\/?$/i.test(ref)) throw new Error('缺少搜索关键词')
+    // 宿主会把非协议的位置参数当工作区路径归一成 file://，这里取文件名
+    // 兼容仍把搜索词写在位置参数里的调用。
+    if (/^file:/i.test(ref)) {
+      try {
+        ref = basename(fileURLToPath(ref)).trim()
+      } catch {
+        // 畸形 file:// 保留原值，下面按普通搜索词处理。
+      }
+    }
+    if (!ref) throw new Error('缺少搜索关键词')
+    text = ref
+  } else if (typeof textValue === 'string') {
+    text = textValue.trim()
+  } else {
+    throw new Error('搜索关键词格式不正确')
+  }
+  if (text.length > MAX_AGENT_CONTACT_SEARCH_TEXT) {
+    throw new Error(`搜索内容最多 ${MAX_AGENT_CONTACT_SEARCH_TEXT} 个字符`)
+  }
+
+  const accountValue = input['account'] ?? input['accountId']
+  let accountId: string | undefined
+  if (accountValue !== undefined && accountValue !== null) {
+    if (typeof accountValue !== 'string') {
+      throw new Error('账号参数格式不正确')
+    }
+    let value = accountValue.trim()
+    if (value) {
+      // 助手常把 ls email:// 返回的 email://<account> 原样传回。
+      if (value.startsWith('email://')) {
+        value = value.slice('email://'.length).replace(/\/+$/, '')
+      }
+      if (!value) throw new Error('缺少账号 id')
+      accountId = value
+    }
+  }
+
+  const limitValue = input['limit']
+  let limit: number | undefined
+  if (limitValue !== undefined && limitValue !== null) {
+    if (typeof limitValue !== 'number' || !Number.isFinite(limitValue)) {
+      throw new Error('返回数量上限格式不正确')
+    }
+    const whole = Math.trunc(limitValue)
+    if (whole < 1) throw new Error('返回数量上限必须大于 0')
+    limit = Math.min(whole, MAX_AGENT_CONTACT_LIMIT)
+  }
+
+  const normalized: PluginCommandInput = { ...input, text }
+  if (accountId) normalized['accountId'] = accountId
+  if (limit !== undefined) normalized['limit'] = limit
+  return normalized
+}
+
+/**
+ * 助手星标入参：支持单封用第 4 个位置参数传邮件引用，或多封用 --refs
+ * （逗号/换行分隔）。页面 API 需要 refs 数组与布尔 flagged，这里统一归一。
+ */
+export function markFlaggedInputOf(
+  input: PluginCommandInput,
+): PluginCommandInput {
+  const value = input['refs']
+  let refs: string[]
+  if (typeof value === 'string' && value.trim() !== '') {
+    refs = value
+      .split(/[,，\n]/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+  } else if (
+    value === undefined ||
+    value === null ||
+    (typeof value === 'string' && value.trim() === '')
+  ) {
+    const ref = typeof input.ref === 'string' ? input.ref.trim() : ''
+    if (!ref || /^email:\/\/?$/i.test(ref)) throw new Error('缺少邮件引用')
+    refs = [ref]
+  } else {
+    throw new Error('邮件引用格式不正确')
+  }
+  if (refs.length === 0) throw new Error('缺少邮件引用')
+  if (refs.length > MAX_AGENT_FLAG_REFS) {
+    throw new Error(`一次最多操作 ${MAX_AGENT_FLAG_REFS} 封邮件`)
+  }
+  return {
+    ...input,
+    refs,
+    flagged: input['flagged'] !== false,
+  }
+}
+
+/**
  * 助手删除入参：命令行只能传字符串，这里拆成页面 API 需要的 refs 数组。
  * 数量上限与宿主授权卡一致，避免批准后才因目标过多失败。
  */
@@ -271,6 +425,10 @@ for (const [action, spec] of Object.entries(EMAIL_COMMANDS)) {
       if (action === 'drafts.compose') {
         raw = await composeWithAttachments(input, ctx)
         raw = await composeWithInlineImages(raw, ctx)
+      } else if (action === 'contacts.search') {
+        raw = contactsSearchInputOf(input)
+      } else if (action === 'mail.markFlagged') {
+        raw = markFlaggedInputOf(input)
       } else if (action === 'mail.delete') {
         raw = deleteInputOf(input)
       } else if (action === 'drafts.delete') {
@@ -315,6 +473,20 @@ commands['email.attachment.locate'] = {
     const ref = String(input.ref ?? '').trim()
     if (!ref) throw new Error('缺少邮件引用')
     return requireRuntime().transport.locateAttachments(ref)
+  },
+}
+
+// 助手按保存路径反查来源邮件：读取本地文件计算实际内容 SHA-256，与本地
+// 资源台账和已发送副本记录联合匹配；只读文件与台账、不联网、不写盘，
+// 因此不需要授权卡。返回来源邮件 ref 后由助手按需用 open 打开详情页。
+commands['email.saved.locate'] = {
+  summary: '按本地保存路径与内容哈希反查来源邮件（只读，不访问网络）',
+  args: { path: { type: 'string', required: true } },
+  expose: { agent: true },
+  run: async (input) => {
+    const path = String(input['path'] ?? '').trim()
+    if (!path) throw new Error('缺少本地文件路径')
+    return requireRuntime().transport.locateSavedFile(path)
   },
 }
 

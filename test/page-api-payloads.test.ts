@@ -47,3 +47,33 @@ test('页面删除命令按宿主命令契约传 refs 字符串', async () => {
     delete globals.window
   }
 })
+
+test('页面星标命令按宿主命令契约传 refs 字符串', async () => {
+  const calls: unknown[][] = []
+  const globals = globalThis as unknown as { window?: unknown }
+  globals.window = {
+    workStudio: {
+      command: async (...args: unknown[]) => {
+        calls.push(args)
+        return { ok: true, data: { updated: 2 } }
+      },
+    },
+  }
+  try {
+    await mailApi.markFlagged(
+      ['email://acc/INBOX/1', 'email://acc/INBOX/2'],
+      false,
+    )
+    assert.deepEqual(calls[0], [
+      'email',
+      'email',
+      'mail.markFlagged',
+      {
+        refs: 'email://acc/INBOX/1,email://acc/INBOX/2',
+        flagged: false,
+      },
+    ])
+  } finally {
+    delete globals.window
+  }
+})

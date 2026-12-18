@@ -19,8 +19,6 @@ import {
   normalizeContentId,
 } from './inline-image'
 
-export const MAX_REMOTE_IMAGES = 100
-
 const ALLOWED_TAGS = [
   'a',
   'abbr',
@@ -249,7 +247,7 @@ function scanLargeAttachments(html: string): LargeAttachmentScan {
 
   // 文件类型图标已在块内；块随后被剥离，图片不能进入远程图片提示。
   // 只认阿里企业邮文件类型图标的固定路径：窗口内可能出现正文自己的
-  // 远程图片，按域名收会把它从“显示图片”列表里误删。
+  // 远程图片，按域名收会把它从远程图片清单里误删。
   const imageSrcs = new Set<string>()
   for (const link of links) {
     const start = Math.max(0, link.index - BIG_ATTACH_TITLE_WINDOW)
@@ -454,6 +452,11 @@ export function sanitizeEmailHtml(
         return { tagName, attribs: cleaned }
       },
       img: (tagName, attribs) => {
+        // 1×1/隐藏的追踪像素直接移除整个标签：不留下占位、不进入远程图清单，
+        // 页面与助手读信都不会为它发起请求。
+        if (isHiddenTrackingImage(attribs)) {
+          return { tagName: 'img-removed', attribs: {} }
+        }
         const cleaned = stripUnsafeAttributes(attribs)
         const alt = cleanAlt(attribs['alt'])
         if (alt) cleaned['alt'] = alt
@@ -491,10 +494,7 @@ export function sanitizeEmailHtml(
         }
 
         if (/^https?:/i.test(src)) {
-          if (
-            remoteImages.length < MAX_REMOTE_IMAGES &&
-            !seenRemote.has(src)
-          ) {
+          if (!seenRemote.has(src)) {
             seenRemote.add(src)
             remoteImages.push({ src, ...(alt ? { alt } : {}) })
           }
@@ -526,6 +526,68 @@ export function sanitizeEmailHtml(
   }
 
   return { html, remoteImages, inlineImagesOmitted, largeAttachments }
+}
+
+/** 解析内联样式中的单个属性值（去掉 !important 与首尾空白）。 */
+function styleValueOf(style: string, property: string): string | undefined {
+  for (const declaration of style.split(';')) {
+    const colon = declaration.indexOf(':')
+    if (colon < 0) continue
+    if (declaration.slice(0, colon).trim().toLowerCase() !== property) continue
+    return declaration
+      .slice(colon + 1)
+      .replace(/!\s*important/gi, '')
+      .trim()
+      .toLowerCase()
+  }
+  return undefined
+}
+
+/** 解析像素尺寸；百分比、auto 等无法确定尺寸的值返回 undefined。 */
+function pixelSizeOf(value: string | undefined): number | undefined {
+  if (!value) return undefined
+  const match = /^(\d+(?:\.\d+)?)\s*(?:px)?$/.exec(value.trim())
+  if (!match?.[1]) return undefined
+  const number = Number(match[1])
+  return Number.isFinite(number) ? number : undefined
+}
+
+/**
+ * 1×1、隐藏或透明度为 0 的图片视为追踪像素。
+ * 追踪像素常见写法：hidden 属性、display:none、visibility:hidden、
+ * opacity:0，以及宽高属性/内联样式同时 ≤1px。
+ */
+export function isHiddenTrackingImage(
+  attribs: Record<string, string>,
+): boolean {
+  if (Object.prototype.hasOwnProperty.call(attribs, 'hidden')) return true
+  const style = attribs['style'] ?? ''
+  if (style) {
+    const display = styleValueOf(style, 'display')
+    if (display === 'none') return true
+    if (styleValueOf(style, 'visibility') === 'hidden') return true
+    const opacity = styleValueOf(style, 'opacity')
+    if (opacity !== undefined) {
+      const number = Number(opacity)
+      if (Number.isFinite(number) && number <= 0) return true
+    }
+  }
+  const styleWidth = styleValueOf(style, 'width')
+  const styleHeight = styleValueOf(style, 'height')
+  const width =
+    styleWidth !== undefined
+      ? pixelSizeOf(styleWidth)
+      : pixelSizeOf(attribs['width']?.trim())
+  const height =
+    styleHeight !== undefined
+      ? pixelSizeOf(styleHeight)
+      : pixelSizeOf(attribs['height']?.trim())
+  return (
+    width !== undefined &&
+    height !== undefined &&
+    width <= 1 &&
+    height <= 1
+  )
 }
 
 /** 丢弃原邮件自带的 data-*、srcset 与事件属性（后续只写受控值）。 */

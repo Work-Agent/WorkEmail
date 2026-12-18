@@ -792,7 +792,7 @@ export function SettingsPanel({
           </div>
         </header>
         <p className="cache-intro">
-          正文缓存保存已下载的邮件正文与内嵌图片，用于离线阅读和正文搜索；
+          正文缓存保存已下载的邮件正文、内嵌图片与已加载的远程图片（含助手读信时缓存的远程图片），用于离线阅读和正文搜索；
           清理后再次打开这些邮件会重新下载，服务器上的邮件不受影响。
         </p>
         {cacheLoading && (

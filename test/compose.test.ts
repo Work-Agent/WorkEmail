@@ -6,13 +6,16 @@ import {
   composeToDraftInput,
   composeToSendInput,
   draftToCompose,
+  formatAddressList,
   forwardSubject,
   hydrateDraftQuotes,
   isValidEmailAddress,
   parseAddressText,
+  prependReplyContent,
   quoteHeaderOf,
   remoteDraftToCompose,
   replySubject,
+  serializeAddressList,
   textToHtml,
 } from '../src/page/shared/compose/compose'
 import { isEditorEmpty } from '../src/page/shared/compose/editor/editor-state'
@@ -118,11 +121,42 @@ test('回复：排除自己，写入 In-Reply-To 与 References', () => {
   ])
 })
 
+test('回复预填正文：纯文本放在引用块前并保留原引用', () => {
+  const base = composeFromMessage(metaOf(), 'reply', account, bodyOf())
+  const compose = prependReplyContent(base, {
+    text: '收到 & 处理\n第二行',
+  })
+  assert.ok(compose.body.startsWith('<p>收到 &amp; 处理<br>第二行</p>'))
+  assert.ok(!compose.body.startsWith('<p></p>'))
+  assert.match(compose.body, /data-email-quote=""/)
+  assert.match(compose.body, /data-quote-source="email:\/\/acc-1\/INBOX\/7"/)
+  assert.ok(compose.body.endsWith('</div><p></p>'))
+  // 收件人、主题、回复头与引用图片映射保持原样。
+  assert.equal(compose.to, base.to)
+  assert.equal(compose.subject, base.subject)
+  assert.equal(compose.inReplyTo, base.inReplyTo)
+  assert.deepEqual(compose.references, base.references)
+  assert.deepEqual(compose.quoteImages, base.quoteImages)
+})
+
+test('回复预填正文：HTML 优先于纯文本，无正文时保持原样', () => {
+  const base = composeFromMessage(metaOf(), 'replyAll', account)
+  const html = '<p>已确认，<strong>按计划</strong>。</p>'
+  const compose = prependReplyContent(base, { text: '忽略我', html })
+  assert.ok(compose.body.startsWith(html))
+  assert.ok(!compose.body.includes('忽略我'))
+  assert.match(compose.body, /data-email-quote=""/)
+
+  assert.equal(prependReplyContent(base), base)
+  assert.equal(prependReplyContent(base, { text: '  \n ' }), base)
+  assert.equal(prependReplyContent(base, { html: '' }), base)
+})
+
 test('全部回复：原发件人和收件人进收件人，原抄送进抄送且去重', () => {
   const compose = composeFromMessage(metaOf(), 'replyAll', account)
   assert.equal(
     compose.to,
-    'Alice <alice@example.com>, Bob <bob@example.com>',
+    'Alice <alice@example.com>\nBob <bob@example.com>',
   )
   assert.equal(compose.cc, 'Carol <carol@example.com>')
 })
@@ -181,27 +215,37 @@ test('转发：不填收件人、不加引用头、正文只有头信息', () =>
   assert.match(compose.body, /Alice &lt;alice@example\.com&gt;/)
 })
 
-test('地址解析支持姓名、裸地址与中文分隔符', () => {
+test('地址解析只按换行分隔，姓名里的逗号原样保留', () => {
   assert.deepEqual(
     parseAddressText(
-      'Alice <alice@example.com>, bob@example.com；Carol <carol@example.com>',
+      'Doe, John <john@example.com>\n"Smith, Alice" <alice@example.com>\nbob@example.com\n',
     ),
     [
-      { name: 'Alice', addr: 'alice@example.com' },
+      { name: 'Doe, John', addr: 'john@example.com' },
+      { name: 'Smith, Alice', addr: 'alice@example.com' },
       { addr: 'bob@example.com' },
-      { name: 'Carol', addr: 'carol@example.com' },
     ],
   )
-  assert.deepEqual(parseAddressText(' ,  '), [])
+  assert.deepEqual(parseAddressText(' \n  '), [])
 })
 
-test('地址解析把换行当作分隔符', () => {
+test('地址串序列化：一行一个地址，往返保留逗号姓名', () => {
+  const addresses = [
+    { name: 'Doe, John', addr: 'john@example.com' },
+    { addr: 'bob@example.com' },
+  ]
+  assert.equal(
+    serializeAddressList(addresses),
+    'Doe, John <john@example.com>\nbob@example.com',
+  )
   assert.deepEqual(
-    parseAddressText('Alice <alice@example.com>\nbob@example.com\n'),
-    [
-      { name: 'Alice', addr: 'alice@example.com' },
-      { addr: 'bob@example.com' },
-    ],
+    parseAddressText(serializeAddressList(addresses)),
+    addresses,
+  )
+  // 只读展示仍用逗号分隔。
+  assert.equal(
+    formatAddressList(addresses),
+    'Doe, John <john@example.com>, bob@example.com',
   )
 })
 
@@ -231,7 +275,10 @@ test('草稿往返：HTML 与收件人保持', () => {
     accountId: 'acc-1',
     inReplyTo: '<original@example.com>',
     references: ['<original@example.com>'],
-    to: [{ name: 'Alice', addr: 'alice@example.com' }],
+    to: [
+      { name: 'Doe, John', addr: 'john@example.com' },
+      { addr: 'bob@example.com' },
+    ],
     cc: [{ addr: 'bob@example.com' }],
     bcc: [],
     subject: 'Re: 项目进展',
@@ -250,7 +297,8 @@ test('草稿往返：HTML 与收件人保持', () => {
   assert.equal(input['bodyHtml'], '<p>收到</p>')
   assert.equal(input['bodyText'], undefined)
   assert.deepEqual(input['to'], [
-    { name: 'Alice', addr: 'alice@example.com' },
+    { name: 'Doe, John', addr: 'john@example.com' },
+    { addr: 'bob@example.com' },
   ])
 })
 
@@ -290,8 +338,8 @@ test('云端草稿恢复为写信状态：收件人、正文、附件与来源�
   )
   assert.equal(compose.mode, 'new')
   assert.equal(compose.accountId, 'acc-1')
-  assert.equal(compose.to, 'Me <me@example.com>, Bob <bob@example.com>')
-  assert.equal(compose.cc, 'Bob <bob@example.com>, Carol <carol@example.com>')
+  assert.equal(compose.to, 'Me <me@example.com>\nBob <bob@example.com>')
+  assert.equal(compose.cc, 'Bob <bob@example.com>\nCarol <carol@example.com>')
   assert.equal(compose.bcc, 'secret@example.com')
   assert.equal(compose.subject, '项目进展')
   assert.equal(compose.body, '<p>云端<b>草稿</b></p>')

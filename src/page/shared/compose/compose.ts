@@ -81,8 +81,8 @@ export function composeFromMessage(
   return {
     mode,
     accountId: account.id,
-    to: mode === 'forward' ? '' : formatAddressList(to),
-    cc: cc.length > 0 ? formatAddressList(cc) : '',
+    to: mode === 'forward' ? '' : serializeAddressList(to),
+    cc: cc.length > 0 ? serializeAddressList(cc) : '',
     bcc: '',
     subject:
       mode === 'forward' ? forwardSubject(meta.subject) : replySubject(meta.subject),
@@ -94,6 +94,34 @@ export function composeFromMessage(
     references: mode === 'forward' ? [] : references,
     sessionKey: 0,
   }
+}
+
+export interface ReplyInitialContent {
+  text?: string
+  html?: string
+}
+
+/**
+ * 把助手生成的回复正文放到引用块之前，保留原邮件的引用块。
+ * 同时提供 HTML 与纯文本时以 HTML 为准；没有正文时保持原样。
+ */
+export function prependReplyContent(
+  compose: ComposeState,
+  content?: ReplyInitialContent,
+): ComposeState {
+  const html =
+    content?.html && content.html.trim()
+      ? content.html
+      : content?.text && content.text.trim()
+        ? textToHtml(content.text)
+        : ''
+  if (!html) return compose
+  // composeFromMessage 预留了一个空段落作为输入位置，直接替换它；
+  // 其余情况在引用块前追加，避免正文落进引用块内部。
+  const body = /^<p><\/p>/.test(compose.body)
+    ? html + compose.body.replace(/^<p><\/p>/, '')
+    : html + compose.body
+  return { ...compose, body }
 }
 
 /** 引用头固定用纯文本；换行在 NodeView / 发送序列化时转成 <br>。 */
@@ -203,9 +231,9 @@ export function draftToCompose(draft: DraftRow): ComposeState {
   return {
     mode: 'new',
     accountId: draft.accountId,
-    to: formatAddressList(draft.to),
-    cc: formatAddressList(draft.cc),
-    bcc: formatAddressList(draft.bcc),
+    to: serializeAddressList(draft.to),
+    cc: serializeAddressList(draft.cc),
+    bcc: serializeAddressList(draft.bcc),
     subject: draft.subject,
     // 新草稿一律保存 bodyHtml；旧草稿只有 bodyText，先转义再包段落。
     body:
@@ -239,9 +267,9 @@ export function remoteDraftToCompose(
   return {
     mode: 'new',
     accountId,
-    to: formatAddressList(meta.to),
-    cc: formatAddressList(meta.cc),
-    bcc: formatAddressList(meta.bcc),
+    to: serializeAddressList(meta.to),
+    cc: serializeAddressList(meta.cc),
+    bcc: serializeAddressList(meta.bcc),
     subject: meta.subject,
     // 与本地草稿一致：优先 HTML；纯文本邮件先转义再包段落。
     body: body.html ?? (body.text ? textToHtml(body.text) : ''),
@@ -373,11 +401,10 @@ export function isValidEmailAddress(addr: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr.trim())
 }
 
-/** 页面侧宽松解析；未闭合的地址保留，发送时由逻辑层拒绝。 */
+/** 页面侧宽松解析；只按换行分隔，姓名里的逗号/分号原样保留。 */
 export function parseAddressText(text: string): EmailAddress[] {
   const result: EmailAddress[] = []
-  // 地址框支持换行，换行与逗号/分号等价。
-  for (const item of text.split(/[,;，；\n]/)) {
+  for (const item of text.split(/\r?\n/)) {
     const value = item.trim()
     if (!value) continue
     const match = /^(.*?)<([^<>]+)>\s*$/.exec(value)
@@ -394,12 +421,18 @@ export function parseAddressText(text: string): EmailAddress[] {
   return result
 }
 
+function formatAddressEntry(address: EmailAddress): string {
+  return address.name ? `${address.name} <${address.addr}>` : address.addr
+}
+
+/** 写信地址输入框的内部格式：一行一个地址，避免姓名里的逗号被误拆。 */
+export function serializeAddressList(addresses: EmailAddress[]): string {
+  return addresses.map(formatAddressEntry).join('\n')
+}
+
+/** 只读展示用（引用头、草稿列表）：多个地址用逗号分隔。 */
 export function formatAddressList(addresses: EmailAddress[]): string {
-  return addresses
-    .map((address) =>
-      address.name ? `${address.name} <${address.addr}>` : address.addr,
-    )
-    .join(', ')
+  return addresses.map(formatAddressEntry).join(', ')
 }
 
 /** 按地址去重（忽略大小写）；exclude 中的地址不会出现在结果里。 */

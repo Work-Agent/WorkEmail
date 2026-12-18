@@ -54,7 +54,7 @@ test('syncFolder 清理服务器已删除的 UID 与正文缓存', async () => {
   await store.write(
     { accountId: 'acc-1', folder: 'INBOX', uid: 2 },
     {
-      schema: 2,
+      schema: 3,
       uidValidity: 100,
       text: '旧正文',
       html: '<p>旧正文</p>',
@@ -245,6 +245,37 @@ test('syncFolder 用 STATUS 的 UIDNEXT，不依赖 SELECT 快照', async () => 
   const result = await run(client, store)
   assert.equal(result.added, 1)
   assert.deepEqual(result.refs.map((ref) => ref.uid), [61])
+})
+
+test('syncFolder 在计数增加但 UIDNEXT 滞后时仍拉取新邮件', async () => {
+  const store = new MemoryStore()
+  const messages = Array.from({ length: 60 }, (_, index) =>
+    fakeMessage(index + 1),
+  )
+  const client = new FakeClient(100, messages)
+  await run(client, store)
+
+  // 模拟阿里企业邮：新邮件 UID 61 已计入 messages=61，但 STATUS 的
+  // UIDNEXT 仍停在旧值 61。不能因此早退只校准计数，必须补拉 UID 61。
+  client.messages.set(61, fakeMessage(61))
+  client.serverCounts = { messages: 61, unseen: 60 }
+  client.serverUidNext = 61
+  client.fetchRanges.length = 0
+
+  const result = await run(client, store)
+  assert.equal(result.added, 1)
+  assert.deepEqual(result.refs.map((ref) => ref.uid), [61])
+  assert.ok(
+    (await store.listMessages('acc-1', 'INBOX')).some((row) => row.uid === 61),
+  )
+  assert.equal((await store.getFolder('acc-1', 'INBOX'))?.totalCount, 61)
+
+  // 服务器 UIDNEXT 恢复后正常推进游标，不重复计为新增。
+  client.serverUidNext = 62
+  const next = await run(client, store)
+  assert.equal(next.added, 0)
+  assert.deepEqual(next.refs, [])
+  assert.equal((await store.getFolder('acc-1', 'INBOX'))?.uidNext, 62)
 })
 
 test('syncFolder 在 UID 稀疏时仍能拉到最近 N 封', async () => {

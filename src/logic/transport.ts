@@ -20,7 +20,7 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -56,6 +56,7 @@ import type {
 } from '../shared/types'
 import { DEFAULT_ATTACHMENT_DIR } from '../shared/types'
 import { textOfHtml } from './body-view'
+import { sha256RegularFile } from './content-hash'
 import { ensureDirectory } from './files'
 import { decodePart, decodePartBytes } from './mime/body-decode'
 import {
@@ -87,6 +88,7 @@ import {
   type ReadImage,
   type ReadPage,
 } from './read-page'
+import { loadRemoteImage } from './remote-image'
 import {
   DRAFTS_REF,
   draftRef,
@@ -96,18 +98,30 @@ import {
   parseDraftsRef,
   parseEmailRef,
 } from './ref'
-import type { BodyCacheLike } from './store/body-cache'
+import {
+  inlineImageCacheRelativePath,
+  remoteImageCacheRelativePath,
+  type BodyCacheLike,
+} from './store/body-cache'
 import type {
   DraftAttachment,
   DraftRow,
   DraftsStore,
 } from './store/local-store'
+import {
+  inlineResourceKey,
+  largeResourceKey,
+  remoteResourceKey,
+} from './resource-keys'
 import type {
   AttachmentRow,
   MailQuery,
   MailRef,
   MailSummary,
   MailStore,
+  MessageResourceInput,
+  MessageResourceKind,
+  MessageResourceRow,
   MessageRow,
   Page,
 } from './store/store'
@@ -217,8 +231,60 @@ export interface LocateAttachmentsResult {
   pendingLargeAttachments: number
 }
 
+/**
+ * 反查匹配方式：
+ * - path+hash：保存路径与文件内容哈希都命中；
+ * - hash：仅内容哈希命中（文件被移动/重命名，或同内容出现在多封邮件）；
+ * - path：文件当前不可读，仅按保存路径兜底（未校验内容）。
+ */
+export type LocatedSavedFileMatch = 'path+hash' | 'hash' | 'path'
+
+/** 按本地保存路径/内容哈希反查到的资源及其来源邮件。 */
+export interface LocatedSavedFile {
+  /** 资源保存时记录的本地路径；已发送资源没有保存路径。 */
+  savedPath?: string
+  savedAt: number
+  kind: MessageResourceKind
+  name: string
+  contentType?: string
+  size?: number
+  /** 记录的资源内容 SHA-256（旧数据可能没有）。 */
+  contentSha256?: string
+  match: LocatedSavedFileMatch
+  /** 内容哈希已校验；仅路径兜底时为 false。 */
+  verified: boolean
+  email: {
+    ref: string
+    subject: string
+    from: string
+    date: number
+    /** 来源邮件已移入回收站（软删）时为 true。 */
+    deleted?: boolean
+  }
+}
+
+export interface LocateSavedFileResult {
+  path: string
+  /**
+   * 查询时按本地文件内容计算出的 SHA-256；文件不存在、不是普通文件或
+   * 不可读时为 null（此时只能按路径兜底，结果 verified:false）。
+   */
+  contentHash: string | null
+  /** 同一路径可能被不同资源先后保存覆盖；按匹配优先级与 savedAt 倒序。 */
+  matches: LocatedSavedFile[]
+}
+
 /** 命令上下文里只依赖读文件与资源访问两件事。 */
 type FetchContext = Pick<PluginContext, 'fs' | 'access'>
+
+/** 正文资源登记所需的最小正文字段；CachedBody 与 EmailBody 都满足。 */
+interface BodyResourcesSource {
+  html?: string
+  inlineImages?: EmailInlineImage[]
+  inlineImagesPending?: PendingInlineImage[]
+  inlineImagesSkipped?: EmailInlineImageSkipped[]
+  fetchedAt?: number
+}
 
 interface FetchedFile {
   path: string
@@ -234,6 +300,8 @@ export class EmailTransport implements ResourceAdapter {
   >()
   /** 同一封邮件的正文缓存读改写串行执行，避免并发点击丢图。 */
   private readonly cacheWrites = new Map<string, Promise<unknown>>()
+  /** 已把正文资源状态登记到 message_resources 的缓存版本，避免重复解析。 */
+  private readonly resourcesSynced = new Set<string>()
 
   /** 同一邮件同一 part 的并发下载去重；多个窗口/命令共享一次 IMAP 请求。 */
   private readonly attachmentInflight = new Map<string, Promise<FetchedFile>>()
@@ -263,6 +331,7 @@ export class EmailTransport implements ResourceAdapter {
         'email.attachment.locate（只读、免授权、不下载）查看 saved/ref；' +
         '确认没有可读副本再调用 email.attachment.fetch（参数 ref、part），' +
         '拿到返回的 ref 后再 read。' +
+        '用户给出本地保存的图片/附件路径时，可用 email.saved.locate 按路径与文件内容 SHA-256 反查来源邮件。' +
         '下载会保存到用户的附件下载目录；未设置时保存在当前工作区的 ' +
         `${DEFAULT_ATTACHMENT_DIR} 目录。docx/pptx 的资源 read 直接返回内容；` +
         'pdf/xlsx 只返回元数据，需要再调用 pdf.read / xlsx.read。' +
@@ -509,6 +578,95 @@ export class EmailTransport implements ResourceAdapter {
     }
   }
 
+  /**
+   * 按用户给出的本地路径反查来源邮件：计算当前文件内容 SHA-256，联合
+   * message_resources 的 saved_path 与 content_sha256 匹配。只读本地状态，
+   * 不访问网络，也不返回数据库/缓存/远程地址。
+   *
+   * 规则：
+   * - 文件可读且算出 hash：只返回内容 hash 命中的行；同路径且同 hash 标记
+   *   path+hash，其余 hash 命中标记 hash（移动/重命名或同内容多封）；路径
+   *   命中但 hash 不符（含旧数据无 hash）的行丢弃。
+   * - 文件不可读/不存在：按路径命中兜底，标记 path、verified:false。
+   */
+  async locateSavedFile(pathInput: string): Promise<LocateSavedFileResult> {
+    const savedPath = normalizeSavedFilePath(pathInput)
+    const contentHash = await sha256RegularFile(savedPath)
+    const [pathRows, hashRows] = await Promise.all([
+      this.backend.store.listResourcesBySavedPath(savedPath),
+      contentHash
+        ? this.backend.store.listResourcesByContentHash(contentHash)
+        : Promise.resolve([] as MessageResourceRow[]),
+    ])
+    const rowIdentity = (row: MessageResourceRow): string =>
+      `${row.accountId}\u0000${row.folder}\u0000${row.uid}\u0000${row.resourceKey}`
+    const candidates = new Map<
+      string,
+      { row: MessageResourceRow; match: LocatedSavedFileMatch }
+    >()
+    if (contentHash) {
+      for (const row of hashRows) {
+        candidates.set(rowIdentity(row), { row, match: 'hash' })
+      }
+      for (const row of pathRows) {
+        if (row.contentSha256 === contentHash) {
+          candidates.set(rowIdentity(row), { row, match: 'path+hash' })
+        }
+      }
+    } else {
+      for (const row of pathRows) {
+        candidates.set(rowIdentity(row), { row, match: 'path' })
+      }
+    }
+    const priority: Record<LocatedSavedFileMatch, number> = {
+      'path+hash': 0,
+      hash: 1,
+      path: 2,
+    }
+    const ordered = [...candidates.values()].sort((left, right) => {
+      const byMatch = priority[left.match] - priority[right.match]
+      if (byMatch !== 0) return byMatch
+      const leftAt = left.row.savedAt ?? left.row.updatedAt
+      const rightAt = right.row.savedAt ?? right.row.updatedAt
+      return rightAt - leftAt || right.row.updatedAt - left.row.updatedAt
+    })
+    const matches: LocatedSavedFile[] = []
+    for (const { row, match } of ordered) {
+      const ref: MailRef = {
+        accountId: row.accountId,
+        folder: row.folder,
+        uid: row.uid,
+      }
+      const active = await this.backend.store.getMessage(ref)
+      const message =
+        active ?? (await this.backend.store.getDeletedMessage(ref))
+      if (!message) continue
+      const contentType = row.contentType?.trim()
+      const name = row.filename?.trim() || savedResourceNameOf(row.kind)
+      const rowSavedPath =
+        row.savedPath ??
+        (match === 'path+hash' || match === 'path' ? savedPath : undefined)
+      matches.push({
+        ...(rowSavedPath ? { savedPath: rowSavedPath } : {}),
+        savedAt: row.savedAt ?? row.updatedAt,
+        kind: row.kind,
+        name,
+        ...(contentType ? { contentType } : {}),
+        ...(row.size !== undefined ? { size: row.size } : {}),
+        ...(row.contentSha256 ? { contentSha256: row.contentSha256 } : {}),
+        match,
+        verified: match !== 'path',
+        email: {
+          ref: messageRef(message.accountId, message.folder, message.uid),
+          subject: message.subject || '(无主题)',
+          from: formatAddress(message.from[0]),
+          date: message.date,
+          ...(active ? {} : { deleted: true }),
+        },
+      })
+    }
+    return { path: savedPath, contentHash, matches }
+  }
   async grep(ref: string, query: string): Promise<Item[]> {
     const page = await this.search(ref, query)
     const items: Item[] = []
@@ -583,6 +741,12 @@ export class EmailTransport implements ResourceAdapter {
         // 缓存里的图片可能被手动删除；正文引用的 cid 仍在服务器结构中时
         // 重新放回待加载队列，避免直接显示“引用已失效”。
         const repaired = repairCachedInline(cached, summary.attachments)
+        await this.syncBodyResources(
+          { accountId: parsed.accountId, folder: parsed.folder, uid: summary.uid },
+          summary.uidValidity,
+          repaired,
+          summary.attachments,
+        )
         this.backend.log(
           `正文首屏：UID ${summary.uid} 缓存命中（图片 ${repaired.inlineImages?.length ?? 0}，待加载 ${repaired.inlineImagesPending?.length ?? 0}）`,
         )
@@ -629,14 +793,21 @@ export class EmailTransport implements ResourceAdapter {
   }
 
   /**
-   * 本页内嵌图：缓存里已有的直接复用，其余逐张走 loadInlineImage
-   * （与详情页点击占位共享 inflight）。单张失败只标记该图，不打断整封。
+   * 本页图片：内嵌图与远程图都先复用本地缓存，其余走安全加载链路。
+   * 远程图使用与页面相同的安全代理（外链 allowlist、SSRF 防护、真实
+   * 位图校验、单张 5MB），成功后写入远程图缓存；单张失败只标记该图。
+   * 整页按正文顺序共享单封 20MB 总量预算，超出的图标记为未发送。
    */
   private async loadReadImages(
     ref: string,
     payload: EmailBodyPayload,
     images: ReadImage[],
   ): Promise<ReadImageResult[]> {
+    const mailRef: MailRef = {
+      accountId: payload.accountId,
+      folder: payload.folder,
+      uid: payload.uid,
+    }
     const cached = new Map(
       (payload.body.inlineImages ?? []).map((item) => [
         item.contentId.toLowerCase(),
@@ -644,41 +815,191 @@ export class EmailTransport implements ResourceAdapter {
       ]),
     )
     const results = new Map<number, ReadImageResult>()
+    const budget = { used: 0 }
+
+    // 内嵌图沿用并行加载；结果先写入映射，再按正文顺序统一核对预算。
     await Promise.all(
-      images.map(async (image) => {
-        if (!image.loadable) {
-          results.set(image.index, { ...image })
-          return
-        }
-        const local = cached.get(image.contentId.toLowerCase())
-        if (local) {
-          results.set(image.index, {
-            ...image,
-            contentType: local.contentType,
-            size: local.size,
-            dataUrl: local.dataUrl,
-            mimeType: local.contentType,
-          })
-          return
-        }
-        try {
-          const loaded = await this.loadInlineImage(ref, image.contentId)
-          results.set(image.index, {
-            ...image,
-            contentType: loaded.contentType,
-            size: loaded.size,
-            dataUrl: loaded.dataUrl,
-            mimeType: loaded.contentType,
-          })
-        } catch (error) {
-          results.set(image.index, {
-            ...image,
-            reason: `图片加载失败：${describeError(error)}`,
-          })
-        }
-      }),
+      images
+        .filter((image) => image.remoteUrl === undefined)
+        .map(async (image) => {
+          if (!image.loadable) {
+            results.set(image.index, { ...image })
+            return
+          }
+          const local = cached.get(image.contentId.toLowerCase())
+          if (local) {
+            results.set(image.index, {
+              ...image,
+              contentType: local.contentType,
+              size: local.size,
+              dataUrl: local.dataUrl,
+              mimeType: local.contentType,
+            })
+            return
+          }
+          try {
+            const loaded = await this.loadInlineImage(ref, image.contentId)
+            results.set(image.index, {
+              ...image,
+              contentType: loaded.contentType,
+              size: loaded.size,
+              dataUrl: loaded.dataUrl,
+              mimeType: loaded.contentType,
+            })
+          } catch (error) {
+            results.set(image.index, {
+              ...image,
+              reason: `图片加载失败：${describeError(error)}`,
+            })
+          }
+        }),
     )
+    for (const image of images) {
+      if (image.remoteUrl !== undefined) continue
+      const result = results.get(image.index) ?? { ...image }
+      results.set(image.index, attachWithinReadBudget(result, budget))
+    }
+
+    // 远程图按正文顺序逐张处理：缓存命中直接复用；未命中才走安全下载器，
+    // 成功下载后写入缓存（写失败不影响本次返回）。顺序处理既避免并发
+    // 重复下载，也能在预算用完时停在网络请求之前。
+    for (const image of images) {
+      if (image.remoteUrl === undefined) continue
+      if (budget.used >= MAX_INLINE_TOTAL_BYTES) {
+        results.set(image.index, {
+          ...image,
+          reason: readOverTotalReason(),
+        })
+        continue
+      }
+      results.set(
+        image.index,
+        attachWithinReadBudget(
+          await this.loadReadRemoteImage(mailRef, payload, image),
+          budget,
+        ),
+      )
+    }
     return images.map((image) => results.get(image.index) ?? { ...image })
+  }
+
+  private async loadReadRemoteImage(
+    mailRef: MailRef,
+    payload: EmailBodyPayload,
+    image: ReadImage,
+  ): Promise<ReadImageResult> {
+    const url = image.remoteUrl ?? ''
+    if (!image.loadable || !url) return { ...image }
+    try {
+      const cache = this.backend.bodyCache
+      const cached = await cache
+        .readRemoteImage(mailRef, payload.uidValidity, url)
+        .catch(() => null)
+      if (cached) {
+        await this.recordRemoteResource(mailRef, payload.uidValidity, url, {
+          cacheState: 'cached',
+          contentType: cached.contentType,
+          size: cached.size,
+          fetchedAt: cached.fetchedAt,
+        })
+        return {
+          ...image,
+          contentType: cached.contentType,
+          size: cached.size,
+          dataUrl: cached.dataUrl,
+          mimeType: cached.contentType,
+        }
+      }
+      const loaded = await loadRemoteImage(url)
+      const stored = await cache
+        .writeRemoteImage(mailRef, payload.uidValidity, {
+          url,
+          contentType: loaded.contentType,
+          size: loaded.size,
+          dataUrl: loaded.dataUrl,
+        })
+        .catch(() => false)
+      if (stored) {
+        await this.recordRemoteResource(mailRef, payload.uidValidity, url, {
+          cacheState: 'cached',
+          contentType: loaded.contentType,
+          size: loaded.size,
+          fetchedAt: Date.now(),
+        })
+      } else {
+        this.backend.log(
+          `远程图片缓存写入失败：UID ${payload.uid} ${url}`,
+        )
+        await this.recordRemoteResource(mailRef, payload.uidValidity, url, {
+          cacheState: 'failed',
+          error: '远程图片缓存写入失败',
+        })
+      }
+      return {
+        ...image,
+        contentType: loaded.contentType,
+        size: loaded.size,
+        dataUrl: loaded.dataUrl,
+        mimeType: loaded.contentType,
+      }
+    } catch (error) {
+      await this.recordRemoteResource(mailRef, payload.uidValidity, url, {
+        cacheState: 'failed',
+        error: describeError(error),
+      })
+      return {
+        ...image,
+        reason: `远程图片加载失败：${describeError(error)}`,
+      }
+    }
+  }
+
+  /** 远程图缓存状态登记到 message_resources；失败只记日志不影响图片返回。 */
+  private async recordRemoteResource(
+    ref: MailRef,
+    uidValidity: number,
+    url: string,
+    state:
+      | {
+          cacheState: 'cached'
+          contentType: string
+          size: number
+          fetchedAt: number
+        }
+      | { cacheState: 'failed'; error: string },
+  ): Promise<void> {
+    const base: MessageResourceInput = {
+      resourceKey: remoteResourceKey(url),
+      kind: 'remote',
+      url,
+    }
+    const input: MessageResourceInput =
+      state.cacheState === 'cached'
+        ? {
+            ...base,
+            contentType: state.contentType,
+            size: state.size,
+            cachePath: remoteImageCacheRelativePath(ref, url),
+            cacheState: 'cached',
+            uidValidity,
+            fetchedAt: state.fetchedAt,
+            lastError: null,
+          }
+        : {
+            ...base,
+            cachePath: null,
+            cacheState: 'failed',
+            uidValidity,
+            fetchedAt: null,
+            lastError: state.error,
+          }
+    try {
+      await this.backend.store.upsertResources(ref, [input])
+    } catch (error) {
+      this.backend.log(
+        `远程图片资源状态写入失败：UID ${ref.uid} ${describeError(error)}`,
+      )
+    }
   }
 
   /**
@@ -1736,8 +2057,17 @@ export class EmailTransport implements ResourceAdapter {
     savedPath: string,
   ): Promise<void> {
     if (!itemId) return
+    // 记录实际落盘文件字节的内容哈希；文件不可读时忽略，不阻断保存。
+    const contentSha256 = await sha256RegularFile(savedPath)
     await this.backend.store
-      .setLargeAttachmentSaved({ ref, itemId, filename, size, savedPath })
+      .setLargeAttachmentSaved({
+        ref,
+        itemId,
+        filename,
+        size,
+        savedPath,
+        ...(contentSha256 ? { contentSha256 } : {}),
+      })
       .catch((error: unknown) => {
         this.backend.log(`超大附件保存记录写入失败：${describeError(error)}`)
       })
@@ -1758,8 +2088,14 @@ export class EmailTransport implements ResourceAdapter {
     part: string,
     path: string,
   ): Promise<void> {
+    const contentSha256 = await sha256RegularFile(path)
     await this.backend.store
-      .setAttachmentSaved(ref, part, path)
+      .setAttachmentSaved(
+        ref,
+        part,
+        path,
+        contentSha256 ?? undefined,
+      )
       .catch((error: unknown) => {
         this.backend.log(`附件保存路径写入失败：${describeError(error)}`)
       })
@@ -1829,6 +2165,12 @@ export class EmailTransport implements ResourceAdapter {
         if (repaired.inlineImagesPending?.length) {
           return this.completeCachedBody(account, folder, summary, repaired)
         }
+        await this.syncBodyResources(
+          { accountId: account.id, folder, uid: summary.uid },
+          summary.uidValidity,
+          repaired,
+          summary.attachments,
+        )
         return {
           body: bodyOfCache(repaired),
           summary,
@@ -2333,6 +2675,7 @@ export class EmailTransport implements ResourceAdapter {
         fetchedAt: _fetchedAt,
         ...rest
       } = current
+      const fetchedAt = Date.now()
       const next: CachedBody = {
         ...rest,
         inlineImages: images,
@@ -2340,7 +2683,7 @@ export class EmailTransport implements ResourceAdapter {
         ...(skipped.length > 0
           ? { inlineImagesSkipped: skipped, inlineImagesOmitted: true }
           : {}),
-        fetchedAt: Date.now(),
+        fetchedAt,
       }
       try {
         const bytes = await this.backend.bodyCache.write(ref, next)
@@ -2351,10 +2694,17 @@ export class EmailTransport implements ResourceAdapter {
               `正文缓存标记写入失败：${describeError(error)}`,
             )
           })
+        await this.recordInlineResource(ref, uidValidity, image, fetchedAt)
         return true
       } catch (error) {
         this.backend.log(
           `内嵌图片缓存写入失败：${describeError(error)}`,
+        )
+        await this.recordInlineFailure(
+          ref,
+          uidValidity,
+          image,
+          describeError(error),
         )
         return false
       }
@@ -2420,8 +2770,9 @@ export class EmailTransport implements ResourceAdapter {
     ) {
       return true
     }
+    const fetchedAt = Date.now()
     const cached: CachedBody = {
-      schema: 2,
+      schema: 3,
       uidValidity: summary.uidValidity,
       text: body.text,
       ...(body.html ? { html: body.html } : {}),
@@ -2436,7 +2787,7 @@ export class EmailTransport implements ResourceAdapter {
       htmlTruncated: body.htmlTruncated,
       ...(body.htmlOmitted ? { htmlOmitted: body.htmlOmitted } : {}),
       ...(body.inlineImagesOmitted ? { inlineImagesOmitted: true } : {}),
-      fetchedAt: Date.now(),
+      fetchedAt,
     }
     let bytes: number
     try {
@@ -2451,12 +2802,250 @@ export class EmailTransport implements ResourceAdapter {
       .catch((error: unknown) => {
         this.backend.log(`正文缓存标记写入失败：${describeError(error)}`)
       })
+    await this.syncBodyResources(
+      ref,
+      summary.uidValidity,
+      cached,
+      summary.attachments,
+    )
     try {
       await this.backend.store.setBodyText(ref, body.text)
     } catch (error) {
       this.backend.log(`正文摘要写入失败：${describeError(error)}`)
     }
     return true
+  }
+
+  /**
+   * 把正文缓存里的内嵌图、远程图与超大附件登记到 message_resources。
+   * 内嵌图以磁盘缓存为准同步 cache_state；远程图/超大附件只补元数据，
+   * 不覆盖已有缓存状态与保存路径。所有失败只记日志，不阻断正文链路。
+   */
+  private async syncBodyResources(
+    ref: MailRef,
+    uidValidity: number,
+    body: BodyResourcesSource,
+    attachments: AttachmentMeta[],
+  ): Promise<void> {
+    const syncKey = `${ref.accountId}\u0000${ref.folder}\u0000${ref.uid}\u0000${uidValidity}\u0000${body.fetchedAt ?? 0}`
+    if (this.resourcesSynced.has(syncKey)) return
+    try {
+      const items = await this.buildBodyResourceInputs(
+        ref,
+        uidValidity,
+        body,
+        attachments,
+      )
+      if (items.length > 0) {
+        await this.backend.store.upsertResources(ref, items)
+      }
+      this.resourcesSynced.add(syncKey)
+    } catch (error) {
+      this.backend.log(
+        `正文资源状态登记失败：UID ${ref.uid} ${describeError(error)}`,
+      )
+    }
+  }
+
+  private async buildBodyResourceInputs(
+    ref: MailRef,
+    uidValidity: number,
+    body: BodyResourcesSource,
+    attachments: AttachmentMeta[],
+  ): Promise<MessageResourceInput[]> {
+    const items: MessageResourceInput[] = []
+    const existing = await this.backend.store.listResources(ref, 'inline')
+    const inlineMeta = new Map<string, AttachmentMeta>()
+    for (const attachment of attachments) {
+      if (!attachment.isInline || !attachment.contentId) continue
+      const contentId = normalizeContentId(attachment.contentId)
+      if (!contentId) continue
+      inlineMeta.set(inlineResourceKey(contentId), attachment)
+    }
+    const touchedInline = new Set<string>()
+    for (const image of body.inlineImages ?? []) {
+      const contentId = normalizeContentId(image.contentId ?? '')
+      if (!contentId) continue
+      const key = inlineResourceKey(contentId)
+      if (touchedInline.has(key)) continue
+      touchedInline.add(key)
+      const meta = inlineMeta.get(key)
+      items.push({
+        resourceKey: key,
+        kind: 'inline',
+        contentId,
+        contentType: image.contentType,
+        size: image.size,
+        ...(meta?.part ? { part: meta.part } : {}),
+        ...(meta?.filename ? { filename: meta.filename } : {}),
+        ...(meta?.disposition ? { disposition: meta.disposition } : {}),
+        ...(meta?.encoding ? { encoding: meta.encoding } : {}),
+        cachePath: inlineImageCacheRelativePath(ref, contentId),
+        cacheState: 'cached',
+        uidValidity,
+        fetchedAt: body.fetchedAt ?? Date.now(),
+        lastError: null,
+      })
+    }
+    const markNotLoaded = (
+      contentIdInput: string,
+      details: {
+        part?: string
+        contentType?: string
+        size?: number
+        encoding?: string
+      },
+    ): void => {
+      const contentId = normalizeContentId(contentIdInput)
+      if (!contentId) return
+      const key = inlineResourceKey(contentId)
+      if (touchedInline.has(key)) return
+      touchedInline.add(key)
+      items.push({
+        resourceKey: key,
+        kind: 'inline',
+        contentId,
+        ...(details.part ? { part: details.part } : {}),
+        ...(details.contentType ? { contentType: details.contentType } : {}),
+        ...(details.size !== undefined ? { size: details.size } : {}),
+        ...(details.encoding ? { encoding: details.encoding } : {}),
+        cachePath: null,
+        cacheState: 'none',
+        uidValidity: null,
+        fetchedAt: null,
+        lastError: null,
+      })
+    }
+    for (const pending of body.inlineImagesPending ?? []) {
+      markNotLoaded(pending.contentId, {
+        part: pending.part,
+        contentType: pending.contentType,
+        size: pending.reportedSize,
+        encoding: pending.encoding,
+      })
+    }
+    for (const skipped of body.inlineImagesSkipped ?? []) {
+      markNotLoaded(skipped.contentId, {
+        ...(skipped.part ? { part: skipped.part } : {}),
+        contentType: skipped.contentType,
+        size: skipped.size,
+      })
+    }
+    // 磁盘上不再保留的内嵌图清掉缓存路径与状态，保留附件元数据。
+    for (const row of existing) {
+      if (touchedInline.has(row.resourceKey)) continue
+      touchedInline.add(row.resourceKey)
+      items.push({
+        resourceKey: row.resourceKey,
+        kind: 'inline',
+        cachePath: null,
+        cacheState: 'none',
+        uidValidity: null,
+        fetchedAt: null,
+        lastError: null,
+      })
+    }
+    if (body.html) {
+      const pending = body.inlineImagesPending ?? []
+      const sanitized = sanitizeEmailHtml(body.html, {
+        inlineImages: body.inlineImages ?? [],
+        inlineImagesSkipped: body.inlineImagesSkipped ?? [],
+        ...(pending.length > 0 ? { inlineImagesPending: pending } : {}),
+        stripLargeAttachments: true,
+      })
+      const remoteSeen = new Set<string>()
+      for (const image of sanitized.remoteImages) {
+        const url = image.src
+        if (!url || remoteSeen.has(url)) continue
+        remoteSeen.add(url)
+        items.push({
+          resourceKey: remoteResourceKey(url),
+          kind: 'remote',
+          url,
+        })
+      }
+      const largeSeen = new Set<string>()
+      for (const entry of sanitized.largeAttachments) {
+        const { itemId } = parseLargeAttachmentUrl(entry.url)
+        if (!itemId || largeSeen.has(itemId)) continue
+        largeSeen.add(itemId)
+        items.push({
+          resourceKey: largeResourceKey(itemId),
+          kind: 'large',
+          itemId,
+          filename: entry.filename,
+          url: entry.url,
+        })
+      }
+    }
+    return items
+  }
+
+  private async recordInlineResource(
+    ref: MailRef,
+    uidValidity: number,
+    image: EmailInlineImage,
+    fetchedAt: number,
+  ): Promise<void> {
+    const contentId = normalizeContentId(image.contentId)
+    if (!contentId) return
+    try {
+      await this.backend.store.upsertResources(ref, [
+        {
+          resourceKey: inlineResourceKey(contentId),
+          kind: 'inline',
+          contentId,
+          contentType: image.contentType,
+          size: image.size,
+          cachePath: inlineImageCacheRelativePath(ref, contentId),
+          cacheState: 'cached',
+          uidValidity,
+          fetchedAt,
+          lastError: null,
+        },
+      ])
+    } catch (error) {
+      this.backend.log(
+        `内嵌图片资源状态写入失败：UID ${ref.uid} ${describeError(error)}`,
+      )
+    }
+  }
+
+  private async recordInlineFailure(
+    ref: MailRef,
+    uidValidity: number,
+    image: EmailInlineImage,
+    message: string,
+  ): Promise<void> {
+    const contentId = normalizeContentId(image.contentId)
+    if (!contentId) return
+    const key = inlineResourceKey(contentId)
+    try {
+      const existing = await this.backend.store
+        .listResources(ref, 'inline')
+        .catch(() => [])
+      if (existing.some((row) => row.resourceKey === key && row.cacheState === 'cached')) {
+        return
+      }
+      await this.backend.store.upsertResources(ref, [
+        {
+          resourceKey: key,
+          kind: 'inline',
+          contentId,
+          contentType: image.contentType,
+          size: image.size,
+          cachePath: null,
+          cacheState: 'failed',
+          uidValidity,
+          fetchedAt: null,
+          lastError: message,
+        },
+      ])
+    } catch (error) {
+      this.backend.log(
+        `内嵌图片资源状态写入失败：UID ${ref.uid} ${describeError(error)}`,
+      )
+    }
   }
 
   // ─── 本地草稿 ────────────────────────────────────────────────────
@@ -2771,12 +3360,56 @@ function imageBlockOf(
   return { mimeType: match[1], data: match[2].replace(/\s+/g, '') }
 }
 
-/** 单条草稿随读取结果返回的内嵌图数量上限，与编辑器插图上限一致。 */
-const MAX_DRAFT_READ_IMAGES = 10
-/** 单张草稿图片上限；正常编辑器草稿合计不超过 3 MB。 */
-const MAX_DRAFT_READ_IMAGE_BYTES = 5 * 1024 * 1024
-/** 单次读取的图片总量上限，避免手工构造的超大草稿拖垮结果。 */
-const MAX_DRAFT_READ_IMAGE_TOTAL_BYTES = 10 * 1024 * 1024
+/** 单页图片共享单封 20MB 预算；单张超过 5MB 或超总量时不附带字节。 */
+function attachWithinReadBudget(
+  result: ReadImageResult,
+  budget: { used: number },
+): ReadImageResult {
+  if (!result.dataUrl) return result
+  const size = result.size ?? dataUrlByteLength(result.dataUrl)
+  if (size > MAX_INLINE_IMAGE_BYTES) {
+    const stripped: ReadImageResult = {
+      ...result,
+      size,
+      reason: '图片超过 5 MB，未发送',
+    }
+    delete stripped.dataUrl
+    delete stripped.mimeType
+    return stripped
+  }
+  if (budget.used + size > MAX_INLINE_TOTAL_BYTES) {
+    const stripped: ReadImageResult = {
+      ...result,
+      size,
+      reason: readOverTotalReason(),
+    }
+    delete stripped.dataUrl
+    delete stripped.mimeType
+    return stripped
+  }
+  budget.used += size
+  return { ...result, size }
+}
+
+function readOverTotalReason(): string {
+  return `超过单封 ${MAX_INLINE_TOTAL_BYTES / 1024 / 1024} MB 图片总量上限，未发送`
+}
+
+function dataUrlByteLength(dataUrl: string): number {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) return 0
+  const header = dataUrl.slice(0, comma)
+  const body = dataUrl.slice(comma + 1)
+  if (/;base64/i.test(header)) {
+    return Buffer.from(body.replace(/\s+/g, ''), 'base64').byteLength
+  }
+  return Buffer.byteLength(body, 'utf8')
+}
+
+/** 单张草稿图片上限，与编辑器插图上限一致。 */
+const MAX_DRAFT_READ_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES
+/** 草稿图片总量上限，与编辑器插图总量上限一致。 */
+const MAX_DRAFT_READ_IMAGE_TOTAL_BYTES = MAX_INLINE_TOTAL_BYTES
 
 /**
  * 草稿正文里的内嵌图：草稿存的是 data URL，这里逐张做真实字节校验，
@@ -2789,7 +3422,6 @@ function readDraftImages(html: string | undefined): ReadImageResult[] {
   let total = 0
   let attached = 0
   for (const tag of html.match(/<img\b[^>]*>/gi) ?? []) {
-    if (images.length >= MAX_DRAFT_READ_IMAGES) break
     const src = imgAttributeOf(tag, 'src')
     if (!src || !/^data:image\//i.test(src)) continue
     const index = images.length + 1
@@ -3104,6 +3736,37 @@ function attachmentNameCandidates(
 function formatAddress(address: EmailAddress | undefined): string {
   if (!address) return ''
   return address.name ? `${address.name} <${address.addr}>` : address.addr
+}
+
+/** 保存路径输入规范化：裸绝对路径或 file:// 地址，统一成 resolve 后的路径。 */
+function normalizeSavedFilePath(value: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) throw new Error('缺少本地文件路径')
+  let path = trimmed
+  if (/^file:/i.test(trimmed)) {
+    try {
+      path = fileURLToPath(trimmed)
+    } catch {
+      throw new Error('文件地址格式不正确')
+    }
+  }
+  if (!isAbsolute(path)) {
+    throw new Error('请提供保存文件的绝对路径或 file:// 地址')
+  }
+  return resolve(path)
+}
+
+function savedResourceNameOf(kind: MessageResourceKind): string {
+  switch (kind) {
+    case 'inline':
+      return '内嵌图片'
+    case 'remote':
+      return '远程图片'
+    case 'large':
+      return '超大附件'
+    default:
+      return '附件'
+  }
 }
 
 function truncateText(text: string): string {

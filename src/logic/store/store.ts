@@ -107,6 +107,69 @@ export interface AttachmentRow extends AttachmentMeta {
   savedAt?: number
 }
 
+/** 统一资源类型：普通附件、正文内嵌图、远程图、超大附件。 */
+export type MessageResourceKind = 'attachment' | 'inline' | 'remote' | 'large'
+/** 本地缓存状态：none 未缓存、cached 已落盘、failed 尝试失败。 */
+export type ResourceCacheState = 'none' | 'cached' | 'failed'
+
+/**
+ * message_resources 表的一行。resource_key 是稳定身份，part 只用于
+ * IMAP FETCH 定位；缓存/保存路径等瞬态字段随同步与加载更新。
+ */
+export interface MessageResourceRow {
+  accountId: string
+  folder: string
+  uid: number
+  resourceKey: string
+  kind: MessageResourceKind
+  part?: string
+  filename?: string
+  contentType?: string
+  size?: number
+  contentId?: string
+  disposition?: string
+  encoding?: string
+  url?: string
+  itemId?: string
+  cachePath?: string
+  cacheState: ResourceCacheState
+  uidValidity?: number
+  fetchedAt?: number
+  lastError?: string
+  savedPath?: string
+  savedAt?: number
+  /** 保存/发送时落盘文件字节的 SHA-256（小写十六进制）。 */
+  contentSha256?: string
+  createdAt: number
+  updatedAt: number
+}
+
+/**
+ * 资源局部更新输入：未提供的字段（undefined）保持原值，null 显式清空。
+ * 同步/迁移写入元数据时不会覆盖已有的保存路径与缓存状态。
+ */
+export interface MessageResourceInput {
+  resourceKey: string
+  kind: MessageResourceKind
+  part?: string | null
+  filename?: string | null
+  contentType?: string | null
+  size?: number | null
+  contentId?: string | null
+  disposition?: string | null
+  encoding?: string | null
+  url?: string | null
+  itemId?: string | null
+  cachePath?: string | null
+  cacheState?: ResourceCacheState
+  uidValidity?: number | null
+  fetchedAt?: number | null
+  lastError?: string | null
+  savedPath?: string | null
+  savedAt?: number | null
+  contentSha256?: string | null
+}
+
 /**
  * 超大附件保存记录：正文里的条目没有 MIME part，用下载页 URL 的
  * item_id 作为稳定身份；记录随所属邮件级联清理。
@@ -247,7 +310,23 @@ export interface MailStore {
     ref: MailRef,
     part: string,
     savedPath: string,
+    contentSha256?: string,
   ): Promise<void>
+
+  /** 统一资源查询；可按 kind 过滤（附件元数据、缓存路径、保存记录共用）。 */
+  listResources(
+    ref: MailRef,
+    kind?: MessageResourceKind,
+  ): Promise<MessageResourceRow[]>
+  /** 统一资源局部 upsert；只更新本次提供的字段，不降级已有缓存/保存状态。 */
+  upsertResources(
+    ref: MailRef,
+    items: MessageResourceInput[],
+  ): Promise<void>
+  /** 按用户保存路径跨邮件反查资源；按 saved_at 倒序，最新保存在前。 */
+  listResourcesBySavedPath(savedPath: string): Promise<MessageResourceRow[]>
+  /** 按内容 SHA-256 跨邮件反查资源；按 saved_at 倒序，最新保存在前。 */
+  listResourcesByContentHash(contentSha256: string): Promise<MessageResourceRow[]>
 
   listLargeAttachmentSaves(ref: MailRef): Promise<LargeAttachmentSaveRow[]>
   setLargeAttachmentSaved(input: {
@@ -256,7 +335,14 @@ export interface MailStore {
     filename: string
     size: number
     savedPath: string
+    contentSha256?: string
   }): Promise<void>
+  /**
+   * 邮件移动到新位置（folder/uid 由服务端重排）：迁移 messages 行、
+   * message_resources 行（含缓存路径与 uid_validity）和 FTS，保留保存路径、
+   * 内容哈希与缓存状态；清除软删标记。
+   */
+  migrateMessage(fromRef: MailRef, toRef: MailRef, uidValidity: number): Promise<void>
 
   stats(): Promise<StoreStats>
 }

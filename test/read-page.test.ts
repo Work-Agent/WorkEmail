@@ -81,19 +81,112 @@ test('正文有 HTML 时生成带图片占位的文本，同图复用一个编�
   )
 })
 
-test('远程图片只留未加载占位，不编号也不发送', () => {
+test('远程图片编号、去重并保留可加载标记', () => {
   const read = buildReadText(
     {
       text: '正文',
-      html: '<p>正文</p><img src="https://example.com/a.png" alt="远程">',
+      html:
+        '<p>正文</p>' +
+        '<img src="https://example.com/a.png" alt="远程">' +
+        '<img src="https://example.com/a.png">' +
+        '<img src="http://example.com/b.jpg">',
       textTruncated: false,
       htmlTruncated: false,
     },
     [],
   )
-  assert.match(read.text, /\[\[远程图片未加载\]\]/)
-  assert.equal(read.images.length, 0)
-  assert.equal(read.tokens.length, 0)
+  assert.equal(read.text, '正文\n\n[[图片 1]][[图片 1]][[图片 2]]')
+  assert.equal(read.images.length, 2)
+  assert.deepEqual(
+    read.images.map((image) => ({
+      index: image.index,
+      remoteUrl: image.remoteUrl,
+      alt: image.alt,
+      loadable: image.loadable,
+    })),
+    [
+      {
+        index: 1,
+        remoteUrl: 'https://example.com/a.png',
+        alt: '远程',
+        loadable: true,
+      },
+      {
+        index: 2,
+        remoteUrl: 'http://example.com/b.jpg',
+        alt: undefined,
+        loadable: true,
+      },
+    ],
+  )
+  assert.deepEqual(
+    read.tokens.map((token) => token.index),
+    [1, 1, 2],
+  )
+})
+
+test('隐藏追踪像素不编号、不留占位，也不进入图片列表', () => {
+  const read = buildReadText(
+    {
+      text: '正文',
+      html:
+        '<p>a<img src="https://track.example/open.gif" width="1" height="1">b</p>' +
+        '<p>c<img src="https://track.example/display.gif" style="display:none">d</p>' +
+        '<img src="https://cdn.example/photo.png" alt="照片">',
+      textTruncated: false,
+      htmlTruncated: false,
+    },
+    [],
+  )
+  assert.equal(read.text, 'ab\n\ncd\n\n[[图片 1]]')
+  assert.equal(read.images.length, 1)
+  assert.equal(read.images[0]?.remoteUrl, 'https://cdn.example/photo.png')
+})
+
+test('远程图片地址不合规时保留占位并标记不可加载原因', () => {
+  const longUrl = `https://example.com/${'a'.repeat(2100)}.png`
+  const read = buildReadText(
+    {
+      text: '正文',
+      html:
+        `<img src="${longUrl}">` +
+        '<img src="https://example.com:8443/a.png">',
+      textTruncated: false,
+      htmlTruncated: false,
+    },
+    [],
+  )
+  assert.equal(read.images.length, 2)
+  assert.equal(read.images[0]?.loadable, false)
+  assert.match(read.images[0]?.reason ?? '', /地址过长/)
+  assert.equal(read.images[1]?.loadable, false)
+  assert.match(read.images[1]?.reason ?? '', /不受支持/)
+})
+
+test('远程图片与内嵌图共享每页 6 张可加载名额', () => {
+  const html = Array.from(
+    { length: 7 },
+    (_, index) =>
+      `<p>第 ${index + 1} 张</p><img src="https://example.com/${index + 1}.png">`,
+  ).join('')
+  const read = buildReadText(
+    {
+      text: '正文',
+      html,
+      textTruncated: false,
+      htmlTruncated: false,
+    },
+    [],
+  )
+  const first = pageOf(read, { offset: 0 })
+  assert.equal(first.images.length, MAX_READ_IMAGES)
+  assert.ok(first.images.every((image) => image.remoteUrl !== undefined))
+  assert.ok(first.nextOffset !== undefined)
+  const second = pageOf(read, { offset: first.nextOffset })
+  assert.deepEqual(
+    second.images.map((image) => image.index),
+    [7],
+  )
 })
 
 test('无 HTML 时退化为纯文本分页', () => {

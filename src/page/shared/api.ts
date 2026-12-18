@@ -18,6 +18,7 @@ import type {
   MailPage,
   MailSendResult,
   MailState,
+  ReplyRequestView,
   SecretsStatus,
   SyncOutcome,
 } from './types'
@@ -141,7 +142,9 @@ export const mailApi = {
   },
 
   markFlagged(refs: string[], flagged: boolean): Promise<unknown> {
-    return pluginCall('mail.markFlagged', { refs, flagged })
+    // 命令契约的 refs 是逗号分隔字符串（助手 CLI 同款入口），
+    // 命令层会拆分并校验数量，再交给 page-api 按数组处理。
+    return pluginCall('mail.markFlagged', { refs: refs.join(','), flagged })
   },
 
   move(refs: string[], folder: string): Promise<unknown> {
@@ -332,6 +335,17 @@ export const mailApi = {
       return pluginCall('drafts.delete', {
         refs: `email://drafts/${encodeURIComponent(id)}`,
       })
+    },
+
+    /** 取出助手的回复请求；按 id 精确取，或按源邮件 ref 兜底取最新一条。 */
+    replyRequest(input: {
+      ref: string
+      id?: string
+    }): Promise<ReplyRequestView | null> {
+      return pluginCall<ReplyRequestView | null>(
+        'drafts.replyRequest',
+        input,
+      )
     },
   },
 }

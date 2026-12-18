@@ -33,6 +33,11 @@ import {
   type EmailPageApiDeps,
 } from '../src/logic/page-api'
 import { messageRef } from '../src/logic/ref'
+import {
+  inlineResourceKey,
+  remoteResourceKey,
+} from '../src/logic/resource-keys'
+import { sha256Hex } from '../src/logic/content-hash'
 import { MemoryStore } from './memory-store'
 import {
   accountOf,
@@ -74,9 +79,12 @@ class FakeClient {
     return true
   }
 
+  /** 测试可覆盖 MOVE 返回的 uidMap/uidValidity，默认空映射走旧清理逻辑。 */
+  moveResult: object = { uidMap: new Map(), uidValidity: 100 }
+
   async messageMove(range: string, destination: string): Promise<object> {
     this.moves.push({ range, destination })
-    return { uidMap: new Map(), uidValidity: 100 }
+    return this.moveResult
   }
 
   async messageDelete(range: string): Promise<boolean> {
@@ -216,6 +224,7 @@ interface Harness {
     raw: Buffer
     envelope: { from: string; to: string[] }
   }>
+  logs: string[]
 }
 
 class FakeEngine {
@@ -453,6 +462,7 @@ async function setup(
     onListChanged?: EmailPageApiDeps['notifyListChanged']
     onDraftsChanged?: EmailPageApiDeps['notifyDraftsChanged']
     onOpenSelfPage?: EmailPageApiDeps['openSelfPage']
+    onReplyRequested?: EmailPageApiDeps['notifyReplyRequested']
     largeAttachment?: EmailPageApiDeps['largeAttachment']
   } = {},
 ): Promise<Harness> {
@@ -472,6 +482,7 @@ async function setup(
   const tempDir = await mkdtemp(join(tmpdir(), 'email-page-tmp-'))
   const local = new FakeLocal()
   const deliveries: Harness['deliveries'] = []
+  const logs: string[] = []
   // 测试等价于宿主文件服务：把测试签发的 token 映射到真实路径。
   const inputs = new Map<string, string>()
   const saves = new Map<string, string>()
@@ -511,7 +522,7 @@ async function setup(
     },
     settings,
     secrets,
-    log: () => undefined,
+    log: (message) => logs.push(message),
     ...(options.onListChanged
       ? { notifyListChanged: options.onListChanged }
       : {}),
@@ -520,6 +531,9 @@ async function setup(
       : {}),
     ...(options.onOpenSelfPage
       ? { openSelfPage: options.onOpenSelfPage }
+      : {}),
+    ...(options.onReplyRequested
+      ? { notifyReplyRequested: options.onReplyRequested }
       : {}),
     deliver:
       options.deliver ??
@@ -551,6 +565,7 @@ async function setup(
       return token
     },
     deliveries,
+    logs,
   }
 }
 
@@ -637,11 +652,31 @@ test('mail.markRead 与 markFlagged 写服务器后更新本地 flags', async ()
     assert.ok(row?.flags.includes('\\Seen'))
     assert.equal(row?.unread, false)
 
+    // 缺省 flagged 为 true：加星标后本地 flags 同步包含 \Flagged。
+    await harness.api['mail.markFlagged']!({ refs: [REF] })
+    assert.deepEqual(harness.connection.client.flagsAdds[1], {
+      range: '1',
+      flags: ['\\Flagged'],
+    })
+    const flaggedRow = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.ok(flaggedRow?.flags.includes('\\Flagged'))
+
     await harness.api['mail.markFlagged']!({ refs: [REF], flagged: false })
     assert.deepEqual(harness.connection.client.flagsRemoves, [
       { range: '1', flags: ['\\Flagged'] },
     ])
+    const unflaggedRow = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.ok(!unflaggedRow?.flags.includes('\\Flagged'))
     assert.deepEqual(changes, [
+      { reason: 'messages', accountId: 'acc-1' },
       { reason: 'messages', accountId: 'acc-1' },
       { reason: 'messages', accountId: 'acc-1' },
     ])
@@ -681,7 +716,7 @@ test('mail.move 校验目标文件夹并在成功后清理源行与正文缓存'
     await harness.store.write(
       { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
       {
-        schema: 2,
+        schema: 3,
         uidValidity: 100,
         text: '正文',
         textTruncated: false,
@@ -714,6 +749,11 @@ test('mail.move 校验目标文件夹并在成功后清理源行与正文缓存'
       null,
     )
     assert.equal(harness.store.bodies.size, 0)
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('移动后未取得目标 UID 映射'),
+      ),
+    )
     assert.deepEqual(harness.engine.syncs, [
       { accountId: 'acc-1', folder: 'Archive' },
     ])
@@ -796,14 +836,34 @@ test('mail.delete 先软删，有回收站时移动，无回收站/永久删除�
 
 test('mail.delete 从回收站删除时永久删除，不移动到其他回收站文件夹', async () => {
   const trashRef = messageRef('acc-1', 'Trash', 1)
+  const hash = sha256Hex('回收站附件')
   const harness = await setup({
-    rows: [summaryOf({ folder: 'Trash' })],
+    rows: [
+      summaryOf({
+        folder: 'Trash',
+        hasAttachment: true,
+        attachments: [
+          attachmentOf({
+            part: '2',
+            filename: 'trash-report.bin',
+            contentType: 'application/octet-stream',
+            size: 16,
+          }),
+        ],
+      }),
+    ],
     folders: [
       folderState('Trash'),
       { ...folderState('Deleted Items'), specialUse: '\\Trash' },
     ],
   })
   try {
+    await harness.store.setAttachmentSaved(
+      { accountId: 'acc-1', folder: 'Trash', uid: 1 },
+      '2',
+      '/saved/trash-report.bin',
+      hash,
+    )
     const result = (await harness.api['mail.delete']!({
       refs: [trashRef],
     })) as { deleted: number; permanent: boolean; folder?: string }
@@ -812,6 +872,15 @@ test('mail.delete 从回收站删除时永久删除，不移动到其他回收�
     assert.equal(result.folder, undefined)
     assert.deepEqual(harness.connection.client.deletes, ['1'])
     assert.equal(harness.connection.client.moves.length, 0)
+    // 永久删除级联清理资源保存路径与内容哈希。
+    assert.deepEqual(
+      await harness.store.listResourcesBySavedPath('/saved/trash-report.bin'),
+      [],
+    )
+    assert.deepEqual(
+      await harness.store.listResourcesByContentHash(hash),
+      [],
+    )
   } finally {
     await cleanup(harness)
   }
@@ -953,18 +1022,22 @@ test('mail.account.remove 停连接、删配置、reload 后删 secrets', async 
 })
 
 test('mail.attachment.saveTo 只允许附件或预算跳过的内嵌图，并原子落盘', async () => {
-  const payload = payloadOf(bodyOf(), {
-    attachments: [
-      attachmentOf(),
-      attachmentOf({
-        part: '3',
-        isInline: true,
-        contentId: 'inline-1',
-        disposition: 'inline',
-      }),
+  const attachments = [
+    attachmentOf(),
+    attachmentOf({
+      part: '3',
+      isInline: true,
+      contentId: 'inline-1',
+      disposition: 'inline',
+    }),
+  ]
+  const payload = payloadOf(bodyOf(), { attachments })
+  const harness = await setup({
+    payload,
+    rows: [
+      summaryOf({ hasAttachment: true, attachments }),
     ],
   })
-  const harness = await setup({ payload })
   const targetDir = await mkdtemp(join(tmpdir(), 'email-attach-'))
   try {
     const target = join(targetDir, 'saved.bin')
@@ -985,6 +1058,16 @@ test('mail.attachment.saveTo 只允许附件或预算跳过的内嵌图，并原
     assert.equal(
       harness.store.saved.get(`acc-1\u0000INBOX\u00001\u00002`),
       target,
+    )
+    const savedRows = await harness.store.listResources(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
+      'attachment',
+    )
+    assert.equal(savedRows.length, 1)
+    assert.equal(savedRows[0]?.savedPath, target)
+    assert.equal(
+      savedRows[0]?.contentSha256,
+      sha256Hex('attachment-bytes'),
     )
 
     await assert.rejects(
@@ -1164,6 +1247,24 @@ test('mail.inlineImage.saveTo 用正文里的 base64 落盘，不重新联网', 
     // 本地 base64 直接落盘，不触发 IMAP 下载。
     assert.deepEqual(harness.connection.client.downloads, [])
     assert.deepEqual(await readdir(targetDir), ['saved.png'])
+    // 保存路径写入 message_resources，供按路径反查来源邮件。
+    const rows = await harness.store.listResources(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
+      'inline',
+    )
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.savedPath, target)
+    assert.equal(typeof rows[0]?.savedAt, 'number')
+    assert.equal(rows[0]?.filename, '小图.png')
+    assert.equal(rows[0]?.contentType, 'image/png')
+    assert.equal(rows[0]?.size, PNG_BYTES.length)
+    assert.equal(rows[0]?.contentId, 'inline-1')
+    assert.equal(rows[0]?.contentSha256, sha256Hex(PNG_BYTES))
+    const inlineHashRows = await harness.store.listResourcesByContentHash(
+      sha256Hex(PNG_BYTES),
+    )
+    assert.equal(inlineHashRows.length, 1)
+    assert.equal(inlineHashRows[0]?.savedPath, target)
 
     await assert.rejects(
       async () =>
@@ -1212,6 +1313,23 @@ test('mail.remoteImage.saveTo 只写页面已加载的图片，不再联网', as
     assert.equal(result.size, PNG_BYTES.length)
     assert.deepEqual(await readFile(target), PNG_BYTES)
     assert.deepEqual(harness.connection.client.downloads, [])
+    const rows = await harness.store.listResources(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 1 },
+      'remote',
+    )
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]?.url, url)
+    assert.equal(rows[0]?.savedPath, target)
+    assert.equal(typeof rows[0]?.savedAt, 'number')
+    assert.equal(rows[0]?.filename, 'photo.png')
+    assert.equal(rows[0]?.contentType, 'image/png')
+    assert.equal(rows[0]?.size, PNG_BYTES.length)
+    assert.equal(rows[0]?.contentSha256, sha256Hex(PNG_BYTES))
+    const remoteHashRows = await harness.store.listResourcesByContentHash(
+      sha256Hex(PNG_BYTES),
+    )
+    assert.equal(remoteHashRows.length, 1)
+    assert.equal(remoteHashRows[0]?.savedPath, target)
 
     await assert.rejects(
       async () =>
@@ -1234,6 +1352,63 @@ test('mail.remoteImage.saveTo 只写页面已加载的图片，不再联网', as
       /只支持/,
     )
     assert.deepEqual(await readdir(targetDir), ['remote.png'])
+  } finally {
+    await cleanup(harness)
+    await rm(targetDir, { recursive: true, force: true })
+  }
+})
+
+test('mail.inlineImage/remoteImage.saveTo：保存路径登记失败不影响文件保存', async () => {
+  const inlineUrl = 'https://example.com/pics/state.png'
+  const dataUrl = `data:image/png;base64,${PNG_BASE64}`
+  const payload = payloadOf(
+    bodyOf({
+      html: `<p>hi</p><img src="cid:inline-fail"><img src="${inlineUrl}">`,
+      inlineImages: [
+        {
+          contentId: 'inline-fail',
+          contentType: 'image/png',
+          size: PNG_BYTES.length,
+          dataUrl,
+        },
+      ],
+    }),
+    { attachments: [] },
+  )
+  const harness = await setup({ payload })
+  const targetDir = await mkdtemp(join(tmpdir(), 'email-image-save-fail-'))
+  try {
+    harness.store.upsertResources = async () => {
+      throw new Error('资源表不可写')
+    }
+    const inlineTarget = join(targetDir, 'inline.png')
+    const inline = (await harness.api['mail.inlineImage.saveTo']!({
+      ref: REF,
+      contentId: 'inline-fail',
+      token: harness.saveToken(inlineTarget),
+    })) as { saved: boolean; size: number }
+    assert.equal(inline.saved, true)
+    assert.deepEqual(await readFile(inlineTarget), PNG_BYTES)
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('内嵌图片保存路径写入失败'),
+      ),
+    )
+
+    const remoteTarget = join(targetDir, 'remote.png')
+    const remote = (await harness.api['mail.remoteImage.saveTo']!({
+      ref: REF,
+      url: inlineUrl,
+      dataUrl,
+      token: harness.saveToken(remoteTarget),
+    })) as { saved: boolean; size: number }
+    assert.equal(remote.saved, true)
+    assert.deepEqual(await readFile(remoteTarget), PNG_BYTES)
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('远程图片保存路径写入失败'),
+      ),
+    )
   } finally {
     await cleanup(harness)
     await rm(targetDir, { recursive: true, force: true })
@@ -1269,6 +1444,131 @@ test('mail.remoteImages.load 只允许正文中的地址且默认不联网', asy
       ref: REF,
     })) as { images: Array<{ url: string }> }
     assert.equal(auto.images[0]!.url, url)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.remoteImages.load：cachedOnly 只读缓存，未命中不联网并返回 cached:false', async () => {
+  const cachedUrl = 'https://cdn.example/cached.png'
+  const uncachedUrl = 'https://cdn.example/uncached.png'
+  const payload = payloadOf(
+    bodyOf({
+      html:
+        `<p>hi</p><img src="${cachedUrl}" alt="已缓存">` +
+        `<img src="${uncachedUrl}" alt="未缓存">`,
+    }),
+    { attachments: [] },
+  )
+  const harness = await setup({ payload })
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  try {
+    assert.equal(
+      await harness.store.writeRemoteImage(ref, 100, {
+        url: cachedUrl,
+        contentType: 'image/png',
+        size: PNG_BYTES.length,
+        dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+      }),
+      true,
+    )
+    const result = (await harness.api['mail.remoteImages.load']!({
+      ref: REF,
+      urls: [cachedUrl, uncachedUrl],
+      cachedOnly: true,
+    })) as {
+      images: Array<{
+        url: string
+        dataUrl?: string
+        contentType?: string
+        size?: number
+        cached?: boolean
+        error?: string
+      }>
+    }
+    assert.equal(result.images.length, 2)
+    assert.equal(result.images[0]?.url, cachedUrl)
+    assert.equal(result.images[0]?.cached, true)
+    assert.equal(result.images[0]?.dataUrl, `data:image/png;base64,${PNG_BASE64}`)
+    assert.equal(result.images[0]?.contentType, 'image/png')
+    assert.equal(result.images[0]?.size, PNG_BYTES.length)
+    assert.equal(result.images[0]?.error, undefined)
+    assert.deepEqual(result.images[1], { url: uncachedUrl, cached: false })
+    assert.deepEqual(harness.connection.client.downloads, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.remoteImages.load：取消批量上限，可一次返回全部正文远程图', async () => {
+  const urls = Array.from(
+    { length: 25 },
+    (_, index) => `https://cdn.example/gallery/${index + 1}.png`,
+  )
+  const payload = payloadOf(
+    bodyOf({
+      html: urls.map((url) => `<img src="${url}">`).join(''),
+    }),
+    { attachments: [] },
+  )
+  const harness = await setup({ payload })
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  try {
+    for (const url of urls) {
+      await harness.store.writeRemoteImage(ref, 100, {
+        url,
+        contentType: 'image/png',
+        size: PNG_BYTES.length,
+        dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+      })
+    }
+    const result = (await harness.api['mail.remoteImages.load']!({
+      ref: REF,
+      cachedOnly: true,
+    })) as { images: Array<{ url: string; cached?: boolean; dataUrl?: string }> }
+    assert.equal(result.images.length, 25)
+    assert.deepEqual(
+      result.images.map((item) => item.url),
+      urls,
+    )
+    assert.ok(result.images.every((item) => item.cached === true && item.dataUrl))
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.cache.*：远程图片缓存计入占用并随清理接口一起删除', async () => {
+  const harness = await setup()
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const url = 'https://cdn.example/cached.png'
+  try {
+    await harness.store.writeRemoteImage(ref, 100, {
+      url,
+      contentType: 'image/png',
+      size: PNG_BYTES.length,
+      dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+    })
+    const stats = (await harness.api['mail.cache.stats']!({})) as {
+      totalBytes: number
+      totalFiles: number
+      accounts: Array<{ accountId: string; bytes: number; files: number }>
+    }
+    assert.ok(stats.totalBytes > PNG_BYTES.length)
+    assert.equal(stats.totalFiles, 0)
+    assert.ok((stats.accounts[0]?.bytes ?? 0) > PNG_BYTES.length)
+
+    const cleared = (await harness.api['mail.cache.clear']!({
+      accountId: 'acc-1',
+    })) as { removedBytes: number; removedFiles: number }
+    assert.ok(cleared.removedBytes > PNG_BYTES.length)
+    assert.equal(
+      await harness.store.readRemoteImage(ref, 100, url),
+      null,
+    )
+    const after = (await harness.api['mail.cache.stats']!({})) as {
+      totalBytes: number
+    }
+    assert.equal(after.totalBytes, 0)
   } finally {
     await cleanup(harness)
   }
@@ -1645,7 +1945,8 @@ test('drafts.compose：助手用扁平字符串保存本地草稿', async () => 
   try {
     const saved = (await harness.api['drafts.compose']!({
       account: 'acc-1',
-      to: '张三 <zhang@example.com>, li@example.com；wang@example.com\nzhao@example.com',
+      // 收件人只按换行分隔，姓名里的逗号必须原样保留。
+      to: 'Doe, John <zhang@example.com>\nli@example.com\\nwang@example.com\nzhao@example.com',
       cc: 'cc@example.com',
       subject: '会议纪要',
       body: '第一行\n第二行',
@@ -1658,7 +1959,7 @@ test('drafts.compose：助手用扁平字符串保存本地草稿', async () => 
     }
     assert.equal(saved.accountId, 'acc-1')
     assert.deepEqual(saved.to, [
-      { name: '张三', addr: 'zhang@example.com' },
+      { name: 'Doe, John', addr: 'zhang@example.com' },
       { addr: 'li@example.com' },
       { addr: 'wang@example.com' },
       { addr: 'zhao@example.com' },
@@ -1748,6 +2049,274 @@ test('drafts.compose：助手用扁平字符串保存本地草稿', async () => 
       /附件参数不正确/,
     )
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('drafts.reply：打开原邮件详情页并生成带预填内容的回复请求', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const openedPages: OpenPageInput[] = []
+  const replyEvents: Array<{ requestId: string; ref: string }> = []
+  const harness = await setup({
+    accounts: [accountOf({ smtp })],
+    onOpenSelfPage: async (input) => {
+      openedPages.push(input)
+    },
+    onReplyRequested: (event) => {
+      replyEvents.push(event)
+    },
+  })
+  try {
+    const result = await harness.api['drafts.reply']!({
+      ref: REF,
+      body: '收到，\n下午处理',
+    })
+    assert.deepEqual(result, { ref: REF, mode: 'reply', opened: true })
+    assert.equal(openedPages.length, 1)
+    const opened = openedPages[0]!
+    assert.equal(opened.surface, 'content')
+    assert.equal(opened.ref, REF)
+    const requestId = opened.query?.['reply']
+    assert.match(requestId ?? '', /^[0-9a-f-]{36}$/)
+    assert.deepEqual(opened.query, { reply: requestId })
+    assert.deepEqual(replyEvents, [{ requestId, ref: REF }])
+    // 回复只打开界面，不保存本地草稿。
+    assert.equal((await harness.local.listDrafts(null)).length, 0)
+
+    const request = await harness.api['drafts.replyRequest']!({
+      ref: REF,
+      id: requestId,
+    })
+    assert.deepEqual(request, {
+      id: requestId,
+      ref: REF,
+      mode: 'reply',
+      bodyText: '收到，\n下午处理',
+    })
+    // 一次性消费；重复取返回空。
+    assert.equal(
+      await harness.api['drafts.replyRequest']!({
+        ref: REF,
+        id: requestId,
+      }),
+      null,
+    )
+
+    // 全部回复 + HTML；带错 ref 的详情页取不走也不消费。
+    await harness.api['drafts.reply']!({
+      ref: REF,
+      mode: 'replyAll',
+      text: '忽略我',
+      html: '<p>全部回复</p>',
+    })
+    const secondId = openedPages[1]!.query?.['reply']
+    assert.ok(secondId)
+    assert.equal(
+      await harness.api['drafts.replyRequest']!({
+        ref: 'email://acc-1/INBOX/2',
+        id: secondId,
+      }),
+      null,
+    )
+    const matched = await harness.api['drafts.replyRequest']!({
+      ref: REF,
+      id: secondId,
+    })
+    assert.deepEqual(matched, {
+      id: secondId,
+      ref: REF,
+      mode: 'replyAll',
+      bodyText: '忽略我',
+      bodyHtml: '<p>全部回复</p>',
+    })
+
+    // 页面首开兜底：不传 id 时按源邮件取最新一条并消费。
+    await harness.api['drafts.reply']!({
+      ref: REF,
+      body: '第一条',
+    })
+    const firstPending = openedPages[2]!.query?.['reply']
+    await harness.api['drafts.reply']!({
+      ref: REF,
+      body: '第二条',
+    })
+    const secondPending = openedPages[3]!.query?.['reply']
+    const latest = (await harness.api['drafts.replyRequest']!({
+      ref: REF,
+    })) as { id: string; bodyText?: string }
+    assert.equal(latest.id, secondPending)
+    assert.equal(latest.bodyText, '第二条')
+    const earlier = await harness.api['drafts.replyRequest']!({
+      ref: REF,
+      id: firstPending,
+    })
+    assert.equal((earlier as { bodyText?: string }).bodyText, '第一条')
+    assert.equal(
+      await harness.api['drafts.replyRequest']!({ ref: REF }),
+      null,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('drafts.reply：校验参数、发信账号与打开失败清理', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const openedPages: OpenPageInput[] = []
+  const replyEvents: Array<{ requestId: string; ref: string }> = []
+  const harness = await setup({
+    accounts: [accountOf({ smtp })],
+    onOpenSelfPage: async (input) => {
+      openedPages.push(input)
+    },
+    onReplyRequested: (event) => {
+      replyEvents.push(event)
+    },
+  })
+  try {
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.reply']!({ ref: REF, content: 'x' }),
+      /未知参数：content/,
+    )
+    await assert.rejects(
+      async () => harness.api['drafts.reply']!({}),
+      /缺少邮件引用/,
+    )
+    await assert.rejects(
+      async () => harness.api['drafts.reply']!({ ref: 'email://acc-1/INBOX' }),
+      /邮件引用格式不正确/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.reply']!({
+          ref: 'email://missing/INBOX/1',
+          body: 'x',
+        }),
+      /邮件账号不存在/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.reply']!({
+          ref: 'email://acc-1/INBOX/99',
+          body: 'x',
+        }),
+      /邮件不存在或尚未同步/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.reply']!({
+          ref: REF,
+          mode: 'forward',
+          body: 'x',
+        }),
+      /回复模式只能是 reply 或 replyAll/,
+    )
+    assert.equal(openedPages.length, 0)
+    assert.equal(replyEvents.length, 0)
+
+    await assert.rejects(
+      async () => harness.api['drafts.replyRequest']!({}),
+      /缺少回复请求参数/,
+    )
+    await assert.rejects(
+      async () =>
+        harness.api['drafts.replyRequest']!({ id: 'bad id!' }),
+      /回复请求 id 不正确/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+
+  // 没有启用的 SMTP 发信账号时不应打开页面。
+  const noSmtp = await setup()
+  try {
+    await assert.rejects(
+      async () => noSmtp.api['drafts.reply']!({ ref: REF, body: 'x' }),
+      /SMTP 发信的账号/,
+    )
+  } finally {
+    await cleanup(noSmtp)
+  }
+
+  // 宿主打开页面失败：回滚待处理请求，也不发通知事件。
+  const failingEvents: Array<{ requestId: string; ref: string }> = []
+  const failing = await setup({
+    accounts: [accountOf({ smtp })],
+    onOpenSelfPage: async () => {
+      throw new Error('窗口不可用')
+    },
+    onReplyRequested: (event) => {
+      failingEvents.push(event)
+    },
+  })
+  try {
+    await assert.rejects(
+      async () => failing.api['drafts.reply']!({ ref: REF, body: 'x' }),
+      /窗口不可用/,
+    )
+    assert.equal(
+      await failing.api['drafts.replyRequest']!({ ref: REF }),
+      null,
+    )
+    assert.equal(failingEvents.length, 0)
+  } finally {
+    await cleanup(failing)
+  }
+
+  // 宿主未提供页面能力时直接报错。
+  const noPage = await setup({ accounts: [accountOf({ smtp })] })
+  try {
+    await assert.rejects(
+      async () => noPage.api['drafts.reply']!({ ref: REF, body: 'x' }),
+      /宿主未提供页面打开能力/,
+    )
+  } finally {
+    await cleanup(noPage)
+  }
+})
+
+test('drafts.replyRequest：过期请求不再返回', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const openedPages: OpenPageInput[] = []
+  const harness = await setup({
+    accounts: [accountOf({ smtp })],
+    onOpenSelfPage: async (input) => {
+      openedPages.push(input)
+    },
+  })
+  const realNow = Date.now
+  try {
+    await harness.api['drafts.reply']!({ ref: REF, body: '过期内容' })
+    const requestId = openedPages[0]!.query?.['reply']
+    Date.now = () => realNow() + 6 * 60_000
+    assert.equal(
+      await harness.api['drafts.replyRequest']!({
+        ref: REF,
+        id: requestId,
+      }),
+      null,
+    )
+  } finally {
+    Date.now = realNow
     await cleanup(harness)
   }
 })
@@ -2083,7 +2652,7 @@ test('mail.cache.*：按账号统计占用，清理后重置标记；同步中�
   const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
   try {
     await harness.store.write(ref, {
-      schema: 2 as const,
+      schema: 3 as const,
       uidValidity: 100,
       text: '正文',
       textTruncated: false,
@@ -2423,6 +2992,899 @@ test('mail.send：deferCopy 在 SMTP 成功后立即返回，副本后台追加'
       { accountId: 'acc-1', folder: 'Sent' },
     ])
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.remoteImages.load：缓存命中与加载失败更新 message_resources 状态', async () => {
+  const cachedUrl = 'https://cdn.example/state-cached.png'
+  const badUrl = 'http://127.0.0.1/state-bad.png'
+  const missUrl = 'https://cdn.example/state-miss.png'
+  const payload = payloadOf(
+    bodyOf({
+      html:
+        `<p>hi</p><img src="${cachedUrl}">` +
+        `<img src="${badUrl}"><img src="${missUrl}">`,
+    }),
+    { attachments: [] },
+  )
+  const harness = await setup({ payload })
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  try {
+    await harness.store.writeRemoteImage(ref, 100, {
+      url: cachedUrl,
+      contentType: 'image/png',
+      size: PNG_BYTES.length,
+      dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+    })
+    const result = (await harness.api['mail.remoteImages.load']!({
+      ref: REF,
+      urls: [cachedUrl, badUrl],
+    })) as {
+      images: Array<{
+        url: string
+        dataUrl?: string
+        cached?: boolean
+        error?: string
+      }>
+    }
+    assert.equal(result.images[0]?.cached, true)
+    assert.ok(result.images[0]?.dataUrl)
+    assert.match(result.images[1]?.error ?? '', /不可访问/)
+
+    const miss = (await harness.api['mail.remoteImages.load']!({
+      ref: REF,
+      urls: [missUrl],
+      cachedOnly: true,
+    })) as { images: Array<{ cached?: boolean }> }
+    assert.equal(miss.images[0]?.cached, false)
+
+    const rows = await harness.store.listResources(ref, 'remote')
+    const cachedRow = rows.find(
+      (row) => row.resourceKey === remoteResourceKey(cachedUrl),
+    )
+    assert.ok(cachedRow)
+    assert.equal(cachedRow.kind, 'remote')
+    assert.equal(cachedRow.cacheState, 'cached')
+    assert.equal(cachedRow.contentType, 'image/png')
+    assert.equal(cachedRow.size, PNG_BYTES.length)
+    assert.equal(cachedRow.uidValidity, 100)
+    assert.match(cachedRow.cachePath ?? '', /resources\/remote-/)
+    assert.equal(typeof cachedRow.fetchedAt, 'number')
+
+    const badRow = rows.find(
+      (row) => row.resourceKey === remoteResourceKey(badUrl),
+    )
+    assert.ok(badRow)
+    assert.equal(badRow.cacheState, 'failed')
+    assert.equal(badRow.cachePath, undefined)
+    assert.match(badRow.lastError ?? '', /不可访问/)
+    // cachedOnly 未命中不联网，也不写资源状态。
+    assert.equal(
+      rows.some((row) => row.resourceKey === remoteResourceKey(missUrl)),
+      false,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.remoteImages.load：资源状态写入失败不影响图片返回', async () => {
+  const cachedUrl = 'https://cdn.example/state-write-fail.png'
+  const payload = payloadOf(
+    bodyOf({ html: `<p>hi</p><img src="${cachedUrl}">` }),
+    { attachments: [] },
+  )
+  const harness = await setup({ payload })
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  try {
+    await harness.store.writeRemoteImage(ref, 100, {
+      url: cachedUrl,
+      contentType: 'image/png',
+      size: PNG_BYTES.length,
+      dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+    })
+    harness.store.upsertResources = async () => {
+      throw new Error('资源表不可写')
+    }
+    const result = (await harness.api['mail.remoteImages.load']!({
+      ref: REF,
+      urls: [cachedUrl],
+    })) as {
+      images: Array<{ url: string; dataUrl?: string; cached?: boolean }>
+    }
+    assert.equal(result.images[0]?.cached, true)
+    assert.equal(result.images[0]?.dataUrl, `data:image/png;base64,${PNG_BASE64}`)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.move 按 MOVE 返回的 uidMap 迁移消息、资源与正文缓存', async () => {
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const toRef = { accountId: 'acc-1', folder: 'Archive', uid: 9 }
+  const hashA = sha256Hex('report-bytes')
+  const hashB = sha256Hex('inline-bytes')
+  const hashC = sha256Hex('remote-bytes')
+  const url = 'https://cdn.example/pic.png'
+  const row = summaryOf({
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'report.bin',
+        contentType: 'application/octet-stream',
+        size: 16,
+      }),
+      attachmentOf({
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: 4,
+        isInline: true,
+        contentId: 'pic',
+        disposition: 'inline',
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [row],
+    folders: [{ ...folderState('Archive'), uidValidity: 200 }],
+  })
+  try {
+    await harness.store.setAttachmentSaved(
+      ref,
+      '2',
+      '/saved/report.bin',
+      hashA,
+    )
+    await harness.store.upsertResources(ref, [
+      {
+        resourceKey: inlineResourceKey('pic'),
+        kind: 'inline',
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: 4,
+        contentId: 'pic',
+        disposition: 'inline',
+        savedPath: '/saved/pic.png',
+        savedAt: 100,
+        contentSha256: hashB,
+        cacheState: 'cached',
+        cachePath: 'cache/acc-1/folders/INBOX/bodies/1/resources/inline-pic.bin',
+        uidValidity: 100,
+        fetchedAt: 42,
+      },
+      {
+        resourceKey: remoteResourceKey(url),
+        kind: 'remote',
+        url,
+        filename: 'remote.png',
+        contentType: 'image/png',
+        size: 4,
+        savedPath: '/saved/remote.png',
+        savedAt: 60,
+        contentSha256: hashC,
+        cacheState: 'cached',
+        cachePath: 'cache/acc-1/folders/INBOX/bodies/1/resources/remote-x.bin',
+        uidValidity: 100,
+        fetchedAt: 43,
+      },
+    ])
+    await harness.store.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '迁移正文',
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    await harness.store.writeRemoteImage(ref, 100, {
+      url,
+      contentType: 'image/png',
+      size: PNG_BYTES.length,
+      dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+    })
+    harness.connection.client.moveResult = {
+      uidMap: new Map([[1, 9]]),
+      uidValidity: 200n,
+    }
+
+    await harness.api['mail.move']!({
+      refs: [REF],
+      folder: 'Archive',
+    })
+
+    assert.deepEqual(harness.connection.client.moves, [
+      { range: '1', destination: 'Archive' },
+    ])
+    assert.equal(await harness.store.getMessage(ref), null)
+    assert.equal(await harness.store.getDeletedMessage(ref), null)
+    const moved = await harness.store.getMessage(toRef)
+    assert.ok(moved)
+    assert.equal(moved?.subject, '测试邮件')
+
+    const resources = await harness.store.listResources(toRef)
+    const attachment = resources.find((item) => item.kind === 'attachment')
+    assert.equal(attachment?.savedPath, '/saved/report.bin')
+    assert.equal(attachment?.contentSha256, hashA)
+    assert.equal(attachment?.filename, 'report.bin')
+    assert.equal(attachment?.part, '2')
+    assert.equal(attachment?.folder, 'Archive')
+    assert.equal(attachment?.uid, 9)
+    assert.equal(typeof attachment?.savedAt, 'number')
+    const inline = resources.find((item) => item.kind === 'inline')
+    assert.equal(inline?.savedPath, '/saved/pic.png')
+    assert.equal(inline?.savedAt, 100)
+    assert.equal(inline?.contentSha256, hashB)
+    assert.equal(inline?.cacheState, 'cached')
+    assert.equal(inline?.uidValidity, 200)
+    assert.equal(inline?.fetchedAt, 42)
+    const remote = resources.find((item) => item.kind === 'remote')
+    assert.equal(remote?.url, url)
+    assert.equal(remote?.savedPath, '/saved/remote.png')
+    assert.equal(remote?.savedAt, 60)
+    assert.equal(remote?.contentSha256, hashC)
+    assert.equal(remote?.cacheState, 'cached')
+    assert.equal(remote?.uidValidity, 200)
+    assert.equal(remote?.fetchedAt, 43)
+
+    const body = await harness.store.read(toRef, 200)
+    assert.equal(body?.text, '迁移正文')
+    assert.equal(body?.uidValidity, 200)
+    assert.equal(await harness.store.read(ref, 100), null)
+    assert.ok(await harness.store.readRemoteImage(toRef, 200, url))
+    assert.equal(await harness.store.readRemoteImage(ref, 100, url), null)
+
+    const byPath = await harness.store.listResourcesBySavedPath(
+      '/saved/report.bin',
+    )
+    assert.equal(byPath.length, 1)
+    assert.equal(byPath[0]?.folder, 'Archive')
+    assert.equal(byPath[0]?.uid, 9)
+    const byHash = await harness.store.listResourcesByContentHash(hashB)
+    assert.equal(byHash.length, 1)
+    assert.equal(byHash[0]?.folder, 'Archive')
+    assert.equal(byHash[0]?.uid, 9)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.move 本地迁移失败时回退清理源数据并记日志', async () => {
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const row = summaryOf({
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'report.bin',
+        contentType: 'application/octet-stream',
+        size: 16,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [row],
+    folders: [folderState('Archive')],
+  })
+  try {
+    const hash = sha256Hex('fallback')
+    await harness.store.setAttachmentSaved(
+      ref,
+      '2',
+      '/saved/report.bin',
+      hash,
+    )
+    await harness.store.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '回退正文',
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    harness.connection.client.moveResult = {
+      uidMap: new Map([[1, 9]]),
+      uidValidity: 200n,
+    }
+    harness.store.migrateMessage = async () => {
+      throw new Error('数据库迁移失败')
+    }
+
+    await harness.api['mail.move']!({
+      refs: [REF],
+      folder: 'Archive',
+    })
+
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('移动后迁移资源记录失败'),
+      ),
+    )
+    assert.equal(await harness.store.getMessage(ref), null)
+    assert.equal(
+      await harness.store.getMessage({
+        accountId: 'acc-1',
+        folder: 'Archive',
+        uid: 9,
+      }),
+      null,
+    )
+    assert.deepEqual(
+      await harness.store.listResourcesBySavedPath('/saved/report.bin'),
+      [],
+    )
+    assert.deepEqual(
+      await harness.store.listResourcesByContentHash(hash),
+      [],
+    )
+    assert.equal(await harness.store.read(ref, 100), null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.move 正文缓存迁移失败只记日志，消息与资源仍迁移', async () => {
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const toRef = { accountId: 'acc-1', folder: 'Archive', uid: 9 }
+  const row = summaryOf({
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'report.bin',
+        contentType: 'application/octet-stream',
+        size: 16,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [row],
+    folders: [folderState('Archive')],
+  })
+  try {
+    const hash = sha256Hex('cache-move-fail')
+    await harness.store.setAttachmentSaved(
+      ref,
+      '2',
+      '/saved/report.bin',
+      hash,
+    )
+    await harness.store.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '缓存迁移失败',
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    harness.connection.client.moveResult = {
+      uidMap: new Map([[1, 9]]),
+      uidValidity: 200n,
+    }
+    harness.store.move = async () => {
+      throw new Error('缓存目录不可移动')
+    }
+
+    await harness.api['mail.move']!({
+      refs: [REF],
+      folder: 'Archive',
+    })
+
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('移动后迁移正文缓存失败'),
+      ),
+    )
+    assert.ok(await harness.store.getMessage(toRef))
+    const byPath = await harness.store.listResourcesBySavedPath(
+      '/saved/report.bin',
+    )
+    assert.equal(byPath[0]?.folder, 'Archive')
+    assert.equal(byPath[0]?.uid, 9)
+    assert.equal(byPath[0]?.contentSha256, hash)
+    // 正文缓存迁移失败只记日志，旧缓存暂留源位置等待后续清理。
+    assert.ok(await harness.store.read(ref, 100))
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.delete 移入回收站时按 uidMap 迁移消息、资源与缓存', async () => {
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const trashRef = { accountId: 'acc-1', folder: 'Trash', uid: 5 }
+  const row = summaryOf({
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'report.bin',
+        contentType: 'application/octet-stream',
+        size: 16,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [row],
+    folders: [{ ...folderState('Trash'), uidValidity: 200 }],
+  })
+  try {
+    const hash = sha256Hex('trash-migrate')
+    await harness.store.setAttachmentSaved(
+      ref,
+      '2',
+      '/saved/report.bin',
+      hash,
+    )
+    await harness.store.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '待删正文',
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    harness.connection.client.moveResult = {
+      uidMap: new Map([[1, 5]]),
+      uidValidity: 200n,
+    }
+
+    const result = (await harness.api['mail.delete']!({
+      refs: [REF],
+    })) as { deleted: number; permanent: boolean; folder?: string }
+
+    assert.deepEqual(result, {
+      deleted: 1,
+      permanent: false,
+      folder: 'Trash',
+    })
+    assert.deepEqual(harness.connection.client.moves, [
+      { range: '1', destination: 'Trash' },
+    ])
+    assert.equal(await harness.store.getMessage(ref), null)
+    assert.equal(await harness.store.getDeletedMessage(ref), null)
+    // 迁移到回收站后清除软删标记，消息重新可见。
+    assert.equal(await harness.store.getDeletedMessage(trashRef), null)
+    const moved = await harness.store.getMessage(trashRef)
+    assert.ok(moved)
+    assert.equal(moved?.subject, '测试邮件')
+
+    const resources = await harness.store.listResources(trashRef)
+    assert.equal(resources[0]?.savedPath, '/saved/report.bin')
+    assert.equal(resources[0]?.contentSha256, hash)
+    assert.equal(resources[0]?.folder, 'Trash')
+    assert.equal(resources[0]?.uid, 5)
+    const byPath = await harness.store.listResourcesBySavedPath(
+      '/saved/report.bin',
+    )
+    assert.equal(byPath[0]?.folder, 'Trash')
+    assert.equal(byPath[0]?.uid, 5)
+    assert.equal(byPath[0]?.contentSha256, hash)
+    const body = await harness.store.read(trashRef, 200)
+    assert.equal(body?.text, '待删正文')
+    assert.equal(await harness.store.read(ref, 100), null)
+    assert.deepEqual(harness.engine.syncs, [
+      { accountId: 'acc-1', folder: 'Trash' },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.delete 永久删除级联清理全部资源保存路径、哈希与缓存', async () => {
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 1 }
+  const url = 'https://cdn.example/perm.png'
+  const row = summaryOf({
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'report.bin',
+        contentType: 'application/octet-stream',
+        size: 16,
+      }),
+      attachmentOf({
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: 4,
+        isInline: true,
+        contentId: 'pic',
+        disposition: 'inline',
+      }),
+    ],
+  })
+  const harness = await setup({ rows: [row] })
+  try {
+    const hashA = sha256Hex('perm-attachment')
+    const hashB = sha256Hex('perm-inline')
+    const hashC = sha256Hex('perm-remote')
+    const hashD = sha256Hex('perm-large')
+    await harness.store.setAttachmentSaved(
+      ref,
+      '2',
+      '/saved/report.bin',
+      hashA,
+    )
+    await harness.store.upsertResources(ref, [
+      {
+        resourceKey: inlineResourceKey('pic'),
+        kind: 'inline',
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: 4,
+        contentId: 'pic',
+        disposition: 'inline',
+        savedPath: '/saved/pic.png',
+        savedAt: 100,
+        contentSha256: hashB,
+        cacheState: 'cached',
+        uidValidity: 100,
+        fetchedAt: 42,
+      },
+      {
+        resourceKey: remoteResourceKey(url),
+        kind: 'remote',
+        url,
+        filename: 'perm.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.length,
+        savedPath: '/saved/remote.png',
+        savedAt: 60,
+        contentSha256: hashC,
+        cacheState: 'cached',
+        uidValidity: 100,
+        fetchedAt: 43,
+      },
+      {
+        resourceKey: 'large:big-1',
+        kind: 'large',
+        itemId: 'big-1',
+        filename: 'big.bin',
+        size: 10,
+        savedPath: '/saved/big.bin',
+        savedAt: 70,
+        contentSha256: hashD,
+      },
+    ])
+    await harness.store.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '永久删除正文',
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    await harness.store.writeRemoteImage(ref, 100, {
+      url,
+      contentType: 'image/png',
+      size: PNG_BYTES.length,
+      dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+    })
+
+    const result = (await harness.api['mail.delete']!({
+      refs: [REF],
+      permanent: true,
+    })) as { deleted: number; permanent: boolean }
+
+    assert.equal(result.deleted, 1)
+    assert.equal(result.permanent, true)
+    assert.deepEqual(harness.connection.client.deletes, ['1'])
+    assert.equal(await harness.store.getMessage(ref), null)
+    assert.equal(await harness.store.getDeletedMessage(ref), null)
+    assert.deepEqual(await harness.store.listResources(ref), [])
+    for (const path of [
+      '/saved/report.bin',
+      '/saved/pic.png',
+      '/saved/remote.png',
+      '/saved/big.bin',
+    ]) {
+      assert.deepEqual(
+        await harness.store.listResourcesBySavedPath(path),
+        [],
+        `${path} 不应再命中`,
+      )
+    }
+    for (const hash of [hashA, hashB, hashC, hashD]) {
+      assert.deepEqual(
+        await harness.store.listResourcesByContentHash(hash),
+        [],
+        `${hash} 不应再命中`,
+      )
+    }
+    assert.equal(await harness.store.read(ref, 100), null)
+    assert.equal(
+      await harness.store.readRemoteImage(ref, 100, url),
+      null,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.attachment.saveTo：保存路径登记失败不影响文件保存', async () => {
+  const payload = payloadOf(bodyOf(), {
+    attachments: [attachmentOf()],
+  })
+  const harness = await setup({ payload })
+  const targetDir = await mkdtemp(join(tmpdir(), 'email-attach-fail-'))
+  try {
+    harness.store.setAttachmentSaved = async () => {
+      throw new Error('资源表不可写')
+    }
+    const target = join(targetDir, 'saved.bin')
+    const result = (await harness.api['mail.attachment.saveTo']!({
+      ref: REF,
+      part: '2',
+      token: harness.saveToken(target),
+    })) as { saved: boolean; name: string; size: number }
+
+    assert.equal(result.saved, true)
+    assert.equal(result.name, 'report.bin')
+    assert.equal(result.size, 16)
+    assert.equal(await readFile(target, 'utf8'), 'attachment-bytes')
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('附件保存路径写入失败'),
+      ),
+    )
+  } finally {
+    await cleanup(harness)
+    await rm(targetDir, { recursive: true, force: true })
+  }
+})
+
+test('mail.send：发送成功把外发附件与内嵌图内容哈希写入已发送副本资源', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const sentRow = summaryOf({
+    folder: 'Sent',
+    uid: 1,
+    subject: '发送哈希',
+    messageId: '<sent@example.com>',
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'note.txt',
+        contentType: 'text/plain',
+        size: 5,
+      }),
+      attachmentOf({
+        part: '3',
+        filename: 'logo.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.length,
+        isInline: true,
+        contentId: 'i-1@workstudio',
+        disposition: 'inline',
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [sentRow],
+    accounts: [accountOf({ smtp })],
+  })
+  harness.secrets.data.set('account:acc-1:smtp', 'smtp-secret')
+  const dir = await mkdtemp(join(tmpdir(), 'email-send-hash-'))
+  const image = join(dir, 'logo.png')
+  const attachment = join(dir, 'note.txt')
+  await writeFile(image, PNG_BYTES)
+  await writeFile(attachment, 'hello')
+  try {
+    const result = (await harness.api['mail.send']!({
+      accountId: 'acc-1',
+      to: ['to@example.com'],
+      subject: '发送哈希',
+      html: '<p><img src="cid:i-1@workstudio"></p>',
+      inlineImages: [
+        {
+          token: harness.inputToken(image),
+          cid: 'i-1@workstudio',
+          name: 'logo.png',
+          contentType: 'image/png',
+        },
+      ],
+      attachments: [{ token: harness.inputToken(attachment) }],
+    })) as { sent: boolean; appended: boolean }
+
+    assert.equal(result.sent, true)
+    assert.equal(result.appended, true)
+    const ref = { accountId: 'acc-1', folder: 'Sent', uid: 1 }
+    const rows = await harness.store.listResources(ref)
+    const inline = rows.find(
+      (item) => item.resourceKey === inlineResourceKey('i-1@workstudio'),
+    )
+    assert.ok(inline, '应存在内嵌图资源行')
+    assert.equal(inline?.contentSha256, sha256Hex(PNG_BYTES))
+    assert.equal(inline?.savedPath, undefined)
+    assert.equal(inline?.savedAt, undefined)
+    const note = rows.find(
+      (item) => item.kind === 'attachment' && item.filename === 'note.txt',
+    )
+    assert.ok(note, '应存在普通附件资源行')
+    assert.equal(note?.contentSha256, sha256Hex('hello'))
+    assert.equal(note?.savedPath, undefined)
+    assert.equal(note?.savedAt, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await cleanup(harness)
+  }
+})
+
+test('mail.send：APPEND 未返回有效 UID 时按 Message-ID 匹配副本记录哈希', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const sentRow = summaryOf({
+    folder: 'Sent',
+    uid: 7,
+    subject: '按 Message-ID 匹配',
+    messageId: '<Sent@Example.com>',
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'note.txt',
+        contentType: 'text/plain',
+        size: 5,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [sentRow],
+    accounts: [accountOf({ smtp })],
+  })
+  harness.secrets.data.set('account:acc-1:smtp', 'smtp-secret')
+  harness.connection.appendResult = { uid: 99, uidValidity: 100 }
+  const dir = await mkdtemp(join(tmpdir(), 'email-send-fallback-'))
+  const attachment = join(dir, 'note.txt')
+  await writeFile(attachment, 'hello')
+  try {
+    const result = (await harness.api['mail.send']!({
+      accountId: 'acc-1',
+      to: ['to@example.com'],
+      subject: '按 Message-ID 匹配',
+      text: '正文',
+      attachments: [{ token: harness.inputToken(attachment) }],
+    })) as { sent: boolean; appended: boolean }
+
+    assert.equal(result.sent, true)
+    assert.equal(result.appended, true)
+    const rows = await harness.store.listResources(
+      { accountId: 'acc-1', folder: 'Sent', uid: 7 },
+      'attachment',
+    )
+    assert.equal(rows[0]?.contentSha256, sha256Hex('hello'))
+    assert.equal(rows[0]?.savedPath, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await cleanup(harness)
+  }
+})
+
+test('mail.send：deferCopy 后台副本同样记录资源内容哈希', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const sentRow = summaryOf({
+    folder: 'Sent',
+    uid: 1,
+    subject: '后台副本哈希',
+    messageId: '<sent@example.com>',
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'note.txt',
+        contentType: 'text/plain',
+        size: 5,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [sentRow],
+    accounts: [accountOf({ smtp })],
+  })
+  harness.secrets.data.set('account:acc-1:smtp', 'smtp-secret')
+  const dir = await mkdtemp(join(tmpdir(), 'email-send-defer-'))
+  const attachment = join(dir, 'note.txt')
+  await writeFile(attachment, 'later')
+  try {
+    const result = (await harness.api['mail.send']!({
+      accountId: 'acc-1',
+      to: ['to@example.com'],
+      subject: '后台副本哈希',
+      text: '正文',
+      deferCopy: true,
+      attachments: [{ token: harness.inputToken(attachment) }],
+    })) as { sent: boolean; copyPending?: boolean }
+
+    assert.equal(result.sent, true)
+    assert.equal(result.copyPending, true)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(harness.connection.appends.length, 1)
+    const rows = await harness.store.listResources(
+      { accountId: 'acc-1', folder: 'Sent', uid: 1 },
+      'attachment',
+    )
+    assert.equal(rows[0]?.contentSha256, sha256Hex('later'))
+    assert.equal(rows[0]?.savedPath, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+    await cleanup(harness)
+  }
+})
+
+test('mail.send：资源哈希记录失败只记日志，不影响发送结果', async () => {
+  const smtp = {
+    host: 'smtp.example.com',
+    port: 587,
+    secure: false,
+    starttls: true,
+    login: 'me@example.com',
+  }
+  const sentRow = summaryOf({
+    folder: 'Sent',
+    uid: 1,
+    subject: '记录失败',
+    messageId: '<sent@example.com>',
+    hasAttachment: true,
+    attachments: [
+      attachmentOf({
+        part: '2',
+        filename: 'note.txt',
+        contentType: 'text/plain',
+        size: 5,
+      }),
+    ],
+  })
+  const harness = await setup({
+    rows: [sentRow],
+    accounts: [accountOf({ smtp })],
+  })
+  harness.secrets.data.set('account:acc-1:smtp', 'smtp-secret')
+  const dir = await mkdtemp(join(tmpdir(), 'email-send-record-fail-'))
+  const attachment = join(dir, 'note.txt')
+  await writeFile(attachment, 'hello')
+  try {
+    harness.store.upsertResources = async () => {
+      throw new Error('资源表不可写')
+    }
+    const result = (await harness.api['mail.send']!({
+      accountId: 'acc-1',
+      to: ['to@example.com'],
+      subject: '记录失败',
+      text: '正文',
+      attachments: [{ token: harness.inputToken(attachment) }],
+    })) as { sent: boolean; appended: boolean }
+
+    assert.equal(result.sent, true)
+    assert.equal(result.appended, true)
+    assert.equal(harness.deliveries.length, 1)
+    assert.ok(
+      harness.logs.some((line) =>
+        line.includes('已发送资源内容哈希记录失败'),
+      ),
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
     await cleanup(harness)
   }
 })

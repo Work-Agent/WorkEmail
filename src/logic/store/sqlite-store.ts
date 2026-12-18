@@ -13,7 +13,22 @@ import { existsSync, mkdirSync, renameSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { BodyCacheLike } from './body-cache'
-import type { AttachmentRow, Cursor, FolderState, FolderSyncBatch, LargeAttachmentSaveRow, MailQuery, MailRef, MailSummary, MessageRow, Page, StoreStats } from './store'
+import type {
+  AttachmentRow,
+  Cursor,
+  FolderState,
+  FolderSyncBatch,
+  LargeAttachmentSaveRow,
+  MailQuery,
+  MailRef,
+  MailSummary,
+  MessageResourceInput,
+  MessageResourceKind,
+  MessageResourceRow,
+  MessageRow,
+  Page,
+  StoreStats,
+} from './store'
 import type { MailAccount } from '../../shared/types'
 import type {
   ApplyResult,
@@ -371,11 +386,13 @@ export class SqliteMailStore implements SqliteExecutor {
     ref: MailRef,
     part: string,
     savedPath: string,
+    contentSha256?: string,
   ): Promise<void> {
     return this.request<void>('setAttachmentSaved', {
       ref,
       part,
       savedPath,
+      ...(contentSha256 ? { contentSha256 } : {}),
     })
   }
 
@@ -394,8 +411,56 @@ export class SqliteMailStore implements SqliteExecutor {
     filename: string
     size: number
     savedPath: string
+    contentSha256?: string
   }): Promise<void> {
     return this.request<void>('setLargeAttachmentSaved', input)
+  }
+
+  listResources(
+    ref: MailRef,
+    kind?: MessageResourceKind,
+  ): Promise<MessageResourceRow[]> {
+    return this.request<MessageResourceRow[]>('listResources', {
+      ref,
+      ...(kind ? { kind } : {}),
+    })
+  }
+
+  upsertResources(
+    ref: MailRef,
+    items: MessageResourceInput[],
+  ): Promise<void> {
+    return this.request<void>('upsertResources', { ref, items })
+  }
+
+  listResourcesBySavedPath(
+    savedPath: string,
+  ): Promise<MessageResourceRow[]> {
+    return this.request<MessageResourceRow[]>(
+      'listResourcesBySavedPath',
+      { savedPath },
+    )
+  }
+
+  listResourcesByContentHash(
+    contentSha256: string,
+  ): Promise<MessageResourceRow[]> {
+    return this.request<MessageResourceRow[]>(
+      'listResourcesByContentHash',
+      { contentSha256 },
+    )
+  }
+
+  migrateMessage(
+    fromRef: MailRef,
+    toRef: MailRef,
+    uidValidity: number,
+  ): Promise<void> {
+    return this.request<void>('migrateMessage', {
+      fromRef,
+      toRef,
+      uidValidity,
+    })
   }
 
   async stats(): Promise<StoreStats> {
@@ -622,6 +687,8 @@ export class SqliteMailStore implements SqliteExecutor {
       case 'upsertAttachments':
       case 'setAttachmentSaved':
       case 'setLargeAttachmentSaved':
+      case 'upsertResources':
+      case 'migrateMessage':
       case 'upsertFolder':
       case 'contacts.save':
       case 'contacts.delete':

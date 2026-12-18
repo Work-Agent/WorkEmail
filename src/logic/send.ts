@@ -13,21 +13,33 @@ import { basename, isAbsolute, resolve, sep } from 'node:path'
 import { htmlToText } from 'html-to-text'
 import { createTransport, type SendMailOptions } from 'nodemailer'
 import { isSmtpEnabled, type EmailAddress, type MailAccount } from '../shared/types'
+import {
+  MAX_BODY_HTML_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
+  MAX_INLINE_IMAGE_TOTAL_BYTES,
+} from '../shared/limits'
+import { sha256RegularFile } from './content-hash'
 import { INLINE_IMAGE_TYPES } from './mime/inline-image'
+import { inlineResourceKey } from './resource-keys'
 import type { ImapConnection } from './sync/connection'
+import type {
+  MailRef,
+  MailStore,
+  MessageResourceInput,
+  MessageResourceRow,
+} from './store/store'
 
 /** 单个字段最多收件人数；页面与逻辑层同时受限。 */
 export const MAX_SEND_RECIPIENTS = 100
 export const MAX_SEND_ATTACHMENTS = 20
 export const MAX_SEND_ATTACHMENT_BYTES = 25 * 1024 * 1024
 export const MAX_SEND_TOTAL_ATTACHMENT_BYTES = 40 * 1024 * 1024
-export const MAX_SEND_BODY_BYTES = 5 * 1024 * 1024
+export const MAX_SEND_BODY_BYTES = MAX_BODY_HTML_BYTES
 export const MAX_SEND_SUBJECT_LENGTH = 998
 export const MAX_SEND_NAME_LENGTH = 200
 /** 正文内嵌图与普通附件分开限额。 */
-export const MAX_INLINE_IMAGES = 50
-export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024
-export const MAX_INLINE_TOTAL_BYTES = 15 * 1024 * 1024
+export { MAX_INLINE_IMAGE_BYTES }
+export const MAX_INLINE_TOTAL_BYTES = MAX_INLINE_IMAGE_TOTAL_BYTES
 const MAX_CONTENT_ID_LENGTH = 200
 
 const SMTP_CONNECTION_TIMEOUT_MS = 20_000
@@ -61,6 +73,8 @@ const SENT_FOLDER_NAMES = new Set([
 export interface SendDeps {
   /** 插件数据目录；其中的数据库/日志/正文缓存永远不允许作为附件发出。 */
   dataDir: string
+  /** 发送成功后把外发附件/内嵌图内容哈希记入已发送副本的资源行。 */
+  store?: MailStore
   connection(accountId: string): Promise<ImapConnection | null>
   sync(accountId: string, folder: string): Promise<unknown>
   log(message: string): void
@@ -119,6 +133,8 @@ interface ResolvedAttachment {
   path: string
   name: string
   size: number
+  /** 外发文件内容的 SHA-256；计算失败时省略。 */
+  contentSha256?: string
 }
 
 interface ResolvedInlineImage extends ResolvedAttachment {
@@ -182,7 +198,7 @@ export async function sendMail(
   if (normalized.deferCopy) {
     // 页面已经拿到“发送成功”；IMAP 上传副本与 Sent 同步在后台完成。
     // 失败只记日志，不阻塞下一次发送，也不影响 SMTP 已投递的事实。
-    void appendSentCopy(deps, account, normalized.sentFolder, raw)
+    void appendSentCopy(deps, account, normalized, raw, messageId)
       .then((copy) => {
         if (copy.warning) deps.log(`已发送副本：${copy.warning}`)
       })
@@ -194,8 +210,9 @@ export async function sendMail(
   const copy = await appendSentCopy(
     deps,
     account,
-    normalized.sentFolder,
+    normalized,
     raw,
+    messageId,
   )
   return {
     sent: true,
@@ -542,10 +559,12 @@ async function attachmentsOf(
         `附件总大小超过 ${MAX_SEND_TOTAL_ATTACHMENT_BYTES / 1024 / 1024} MB`,
       )
     }
+    const contentSha256 = await sha256RegularFile(absolute)
     result.push({
       path: absolute,
       name: safeFilename(raw['name'], absolute),
       size: info.size,
+      ...(contentSha256 ? { contentSha256 } : {}),
     })
   }
   return result
@@ -557,9 +576,6 @@ async function inlineImagesOf(
 ): Promise<ResolvedInlineImage[]> {
   if (value === undefined || value === null) return []
   if (!Array.isArray(value)) throw new Error('内嵌图片参数不正确')
-  if (value.length > MAX_INLINE_IMAGES) {
-    throw new Error(`内嵌图片最多 ${MAX_INLINE_IMAGES} 张`)
-  }
   const result: ResolvedInlineImage[] = []
   const seen = new Set<string>()
   let total = 0
@@ -608,12 +624,14 @@ async function inlineImagesOf(
         `内嵌图片总大小超过 ${MAX_INLINE_TOTAL_BYTES / 1024 / 1024} MB`,
       )
     }
+    const contentSha256 = await sha256RegularFile(absolute)
     result.push({
       path: absolute,
       name: safeFilename(raw['name'], absolute),
       size: info.size,
       contentType,
       cid,
+      ...(contentSha256 ? { contentSha256 } : {}),
     })
   }
   return result
@@ -811,8 +829,9 @@ async function deliverSmtp(
 async function appendSentCopy(
   deps: SendDeps,
   account: MailAccount,
-  override: string | undefined,
+  normalized: NormalizedSend,
   raw: Buffer,
+  messageId: string | undefined,
 ): Promise<Omit<MailSendResult, 'sent' | 'messageId'>> {
   let connection: ImapConnection | null
   try {
@@ -827,7 +846,7 @@ async function appendSentCopy(
 
   let folder: string | null = null
   try {
-    folder = await resolveSentFolder(connection, override)
+    folder = await resolveSentFolder(connection, normalized.sentFolder)
   } catch (error) {
     deps.log(`探测已发送文件夹失败：${describeError(error)}`)
     return {
@@ -839,12 +858,19 @@ async function appendSentCopy(
     return { appended: false, warning: '未找到已发送文件夹，未保存副本' }
   }
 
+  let appendedUid: number | undefined
   try {
     const result = await connection.run((client) =>
       client.append(folder, raw, ['\\Seen']),
     )
     if (result === false) {
       return { appended: false, warning: '服务器拒绝保存已发送副本' }
+    }
+    if (result && typeof result === 'object') {
+      const uid = (result as { uid?: unknown }).uid
+      if (typeof uid === 'number' && Number.isInteger(uid) && uid > 0) {
+        appendedUid = uid
+      }
     }
   } catch (error) {
     deps.log(`保存已发送副本失败：${describeError(error)}`)
@@ -861,7 +887,150 @@ async function appendSentCopy(
   } catch (error) {
     deps.log(`已发送副本同步失败：${describeError(error)}`)
   }
+  // 同步后目标资源行才存在；记录失败只记日志，不影响发送结果。
+  try {
+    await recordSentResourceHashes(
+      deps,
+      account.id,
+      folder,
+      appendedUid,
+      messageId,
+      normalized,
+    )
+  } catch (error) {
+    deps.log(`已发送资源内容哈希记录失败：${describeError(error)}`)
+  }
   return { appended: true, folder }
+}
+
+/** 去掉 Message-ID 两侧的尖括号并统一大小写，便于跨 header 匹配。 */
+function normalizeMessageIdForMatch(
+  value: string | undefined,
+): string | undefined {
+  const trimmed = (value ?? '').trim().replace(/^<+|>+$/g, '').trim()
+  return trimmed ? trimmed.toLowerCase() : undefined
+}
+
+/**
+ * 把外发附件/内嵌图的内容 SHA-256 写入已发送副本对应的 message_resources
+ * 行（不写 saved_path）。优先用 APPEND 返回的 UID，其次按 Message-ID 定位；
+ * 匹配不到时跳过并记录日志。
+ */
+async function recordSentResourceHashes(
+  deps: SendDeps,
+  accountId: string,
+  folder: string,
+  appendedUid: number | undefined,
+  messageId: string | undefined,
+  normalized: NormalizedSend,
+): Promise<void> {
+  const store = deps.store
+  if (!store) return
+  const hasHashes =
+    normalized.attachments.some((item) => item.contentSha256) ||
+    normalized.inlineImages.some((item) => item.contentSha256)
+  if (!hasHashes) return
+
+  const targetRef = await findSentMessageRef(
+    store,
+    accountId,
+    folder,
+    appendedUid,
+    messageId,
+  )
+  if (!targetRef) {
+    deps.log(
+      `已发送副本已同步但未找到对应邮件，跳过资源内容哈希记录：${folder}` +
+        (appendedUid ? ` UID ${appendedUid}` : ''),
+    )
+    return
+  }
+  const rows = await store.listResources(targetRef)
+  const updates = matchSentResourceHashes(rows, normalized)
+  if (updates.length === 0) return
+  await store.upsertResources(targetRef, updates)
+}
+
+async function findSentMessageRef(
+  store: MailStore,
+  accountId: string,
+  folder: string,
+  appendedUid: number | undefined,
+  messageId: string | undefined,
+): Promise<MailRef | null> {
+  if (appendedUid !== undefined) {
+    const ref: MailRef = { accountId, folder, uid: appendedUid }
+    if (await store.getMessage(ref)) return ref
+  }
+  const wanted = normalizeMessageIdForMatch(messageId)
+  if (!wanted) return null
+  const rows = await store.listMessages(accountId, folder)
+  const matched = rows
+    .filter(
+      (row) => normalizeMessageIdForMatch(row.messageId) === wanted,
+    )
+    .sort((a, b) => b.date - a.date || b.uid - a.uid)[0]
+  return matched
+    ? { accountId: matched.accountId, folder: matched.folder, uid: matched.uid }
+    : null
+}
+
+function matchSentResourceHashes(
+  rows: MessageResourceRow[],
+  normalized: NormalizedSend,
+): MessageResourceInput[] {
+  const updates: MessageResourceInput[] = []
+  const used = new Set<string>()
+  // 内嵌图按 cid 生成的稳定键匹配；大小写/尖括号差异由 inlineResourceKey 归一。
+  for (const image of normalized.inlineImages) {
+    if (!image.contentSha256) continue
+    const key = inlineResourceKey(image.cid)
+    const row = rows.find(
+      (candidate) =>
+        candidate.kind === 'inline' &&
+        !used.has(candidate.resourceKey) &&
+        (candidate.resourceKey === key ||
+          (candidate.contentId !== undefined &&
+            inlineResourceKey(candidate.contentId) === key)),
+    )
+    if (!row) continue
+    used.add(row.resourceKey)
+    updates.push({
+      resourceKey: row.resourceKey,
+      kind: row.kind,
+      contentSha256: image.contentSha256,
+    })
+  }
+  // 普通附件优先按名称+大小匹配，其次名称，最后按顺序兜底。
+  const attachmentRows = rows.filter(
+    (row) => row.kind === 'attachment' && !used.has(row.resourceKey),
+  )
+  const pick = (
+    predicate: (row: MessageResourceRow) => boolean,
+  ): MessageResourceRow | undefined => {
+    const found = attachmentRows.find(
+      (row) => !used.has(row.resourceKey) && predicate(row),
+    )
+    if (found) used.add(found.resourceKey)
+    return found
+  }
+  for (const attachment of normalized.attachments) {
+    const row =
+      pick(
+        (candidate) =>
+          candidate.filename === attachment.name &&
+          candidate.size === attachment.size,
+      ) ??
+      pick((candidate) => candidate.filename === attachment.name) ??
+      pick(() => true)
+    if (!row || !attachment.contentSha256) continue
+    updates.push({
+      resourceKey: row.resourceKey,
+      kind: row.kind,
+      contentSha256: attachment.contentSha256,
+    })
+  }
+  return updates
 }
 
 async function resolveSentFolder(

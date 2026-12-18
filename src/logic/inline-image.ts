@@ -6,14 +6,17 @@
 //
 // 大小与格式限制与编辑器插图一致，避免命令生成的草稿打不开或超限。
 
-/** 正文图片数量上限。 */
-export const MAX_INLINE_IMAGES = 10
-/** 单张图片上限，与编辑器插图一致。 */
-export const MAX_INLINE_IMAGE_BYTES = 1024 * 1024
-/** 正文图片总量上限，与编辑器插图一致。 */
-export const MAX_INLINE_IMAGE_TOTAL_BYTES = 3 * 1024 * 1024
-/** 草稿正文上限；逻辑层 drafts.save 也会校验。 */
-export const MAX_DRAFT_HTML_BYTES = 5 * 1024 * 1024
+import {
+  MAX_DRAFT_HTML_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
+  MAX_INLINE_IMAGE_TOTAL_BYTES,
+} from '../shared/limits'
+
+export {
+  MAX_DRAFT_HTML_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
+  MAX_INLINE_IMAGE_TOTAL_BYTES,
+}
 
 const IMAGE_TYPES = new Set([
   'image/png',
@@ -52,18 +55,18 @@ export function prepareInlineImages(
   html: string,
   files: readonly InlineImageInput[],
 ): InlineImagesResult {
-  if (files.length > MAX_INLINE_IMAGES) {
-    throw new Error(`正文图片最多 ${MAX_INLINE_IMAGES} 张`)
-  }
-
   let total = 0
   const images = files.map((file) => {
     if (file.bytes.byteLength > MAX_INLINE_IMAGE_BYTES) {
-      throw new Error(`图片「${file.name}」超过 1 MB`)
+      throw new Error(
+        `图片「${file.name}」超过 ${MAX_INLINE_IMAGE_BYTES / 1024 / 1024} MB`,
+      )
     }
     total += file.bytes.byteLength
     if (total > MAX_INLINE_IMAGE_TOTAL_BYTES) {
-      throw new Error('正文图片总大小超过 3 MB')
+      throw new Error(
+        `正文图片总大小超过 ${MAX_INLINE_IMAGE_TOTAL_BYTES / 1024 / 1024} MB`,
+      )
     }
     const type = detectImageType(file.bytes)
     if (!type || !IMAGE_TYPES.has(type)) {
@@ -106,7 +109,9 @@ export function prepareInlineImages(
     throw new Error('内嵌图片占位符必须写在 img 标签的 src 上')
   }
   if (Buffer.byteLength(replaced, 'utf8') > MAX_DRAFT_HTML_BYTES) {
-    throw new Error('正文超过 5 MB；请压缩图片或减少图片数量')
+    throw new Error(
+      `正文超过 ${MAX_DRAFT_HTML_BYTES / 1024 / 1024} MB；请压缩图片或减少图片数量`,
+    )
   }
   return { html: replaced, used }
 }

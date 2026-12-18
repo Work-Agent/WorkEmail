@@ -24,7 +24,6 @@ import {
   Eye,
   FolderInput,
   Forward,
-  ImageOff,
   Mail,
   Paperclip,
   RefreshCw,
@@ -54,6 +53,7 @@ import {
   hostCommand,
   pluginCall,
   setTabTitle,
+  workStudioBridge,
 } from '../shared/page-client'
 import { isTrashFolder, isTrashFolderName } from '../shared/folders'
 import {
@@ -65,7 +65,11 @@ import { parseEmailRef } from '../logic/ref'
 import { initTheme, type Theme } from '../shared/theme'
 import { mailApi } from './shared/api'
 import { ComposePanel } from './shared/compose/ComposePanel'
-import { composeFromMessage } from './shared/compose/compose'
+import {
+  composeFromMessage,
+  prependReplyContent,
+  type ReplyInitialContent,
+} from './shared/compose/compose'
 import {
   exportForwardAttachments,
   prepareOutgoingHtml,
@@ -81,6 +85,7 @@ import {
   type MailBodyView,
   type MailMessageMeta,
   type MailState,
+  type ReplyRequestView,
 } from './shared/types'
 import './styles.css'
 
@@ -119,11 +124,11 @@ interface RemoteImageResult {
   dataUrl?: string
   contentType?: string
   size?: number
+  cached?: boolean
   error?: string
 }
 
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
-const REMOTE_BATCH = 20
 
 /** 与逻辑层预览规则一致：位图且不超过 2MB。 */
 function canPreview(item: { contentType: string; size: number }): boolean {
@@ -150,6 +155,9 @@ function applyRemoteImages(
     // 保留原始地址：图片查看器保存时交给逻辑层核对并取名称。
     image.setAttribute('data-remote-url', source)
     image.removeAttribute('data-remote-src')
+    if (image.getAttribute('alt') === '远程图片未加载') {
+      image.removeAttribute('alt')
+    }
     changed = true
   }
   return changed ? parsed.body.innerHTML : html
@@ -195,33 +203,46 @@ function isCircularPlaceholder(image: Element): boolean {
 /**
  * 未加载的远程图片不能直接作为 <img> 占位：原图的固定宽高、
  * border-radius:50% 会被浏览器作用到破损图片上，导致文字裁剪、圆形变形、
- * 溢出表格单元格并覆盖相邻文字。这里把纯占位替换为 span，已加载图片不受影响。
+ * 溢出表格单元格并覆盖相邻文字。这里把纯占位替换为可点击的 span，
+ * 并保留原图属性供加载成功后原位还原；已加载图片不受影响。
  */
 function prepareRemotePlaceholders(html: string): string {
   if (!html.includes('data-remote-src')) return html
   const parsed = new DOMParser().parseFromString(html, 'text/html')
   let changed = false
   for (const image of parsed.querySelectorAll('img[data-remote-src]')) {
+    const source = image.getAttribute('data-remote-src') ?? ''
+    if (!source) continue
     const width = imageDimension(image, 'width')
     const height = imageDimension(image, 'height')
     const compact =
       width !== undefined &&
       height !== undefined &&
       (width <= 80 || height <= 40)
-    const alt = image.getAttribute('alt')?.trim() || '远程图片未加载'
+    const rawAlt = image.getAttribute('alt')?.trim() ?? ''
+    const alt = rawAlt && rawAlt !== '远程图片未加载' ? rawAlt : ''
+    const label = alt || '远程图片未加载'
     const placeholder = parsed.createElement('span')
     placeholder.setAttribute('class', 'email-remote-placeholder')
     placeholder.setAttribute('data-remote-placeholder', 'true')
+    placeholder.setAttribute('data-remote-url', source)
     placeholder.setAttribute('role', 'img')
-    placeholder.setAttribute('aria-label', '远程图片未加载')
-    placeholder.setAttribute('title', '远程图片未加载')
+    placeholder.setAttribute('aria-label', label)
+    placeholder.setAttribute('title', label)
+    if (alt) placeholder.setAttribute('data-remote-alt', alt)
+    for (const attribute of ['width', 'height', 'style', 'title'] as const) {
+      const value = image.getAttribute(attribute)
+      if (value !== null && value !== '') {
+        placeholder.setAttribute(`data-remote-${attribute}`, value)
+      }
+    }
     if (compact) {
       placeholder.setAttribute('data-remote-placeholder-size', 'compact')
       placeholder.style.width = `${width}px`
       placeholder.style.height = `${height}px`
       if (isCircularPlaceholder(image)) placeholder.style.borderRadius = '50%'
     } else {
-      placeholder.textContent = alt
+      placeholder.textContent = label
     }
     image.replaceWith(placeholder)
     changed = true
@@ -366,7 +387,7 @@ function wrapQuotedContent(html: string, open = false): string {
 
   const details = parsed.createElement('details')
   details.className = 'mail-quote'
-  // 文档重建（如加载远程图片）时沿用用户当前的展开状态，避免引用被重新折叠。
+  // 文档重建（如正文更新）时沿用用户当前的展开状态，避免引用被重新折叠。
   if (open) details.setAttribute('open', '')
   const summary = parsed.createElement('summary')
   summary.className = 'mail-quote-toggle'
@@ -381,6 +402,36 @@ function wrapQuotedContent(html: string, open = false): string {
   // summary 必须是 details 的第一个子元素，否则浏览器会用默认摘要“详情”。
   details.append(summary, quote)
   return parsed.body.innerHTML
+}
+
+const REPLY_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/
+
+/** 启动参数里的回复请求 id；格式不对时当作没有，避免把任意字符串传给 API。 */
+function replyRequestIdOf(value: string | null | undefined): string | null {
+  const id = typeof value === 'string' ? value.trim() : ''
+  return REPLY_REQUEST_ID_PATTERN.test(id) ? id : null
+}
+
+/** 比较两封邮件的引用；目录编码差异不应导致已打开详情页漏掉事件。 */
+function sameMessageRef(left: string, right: string): boolean {
+  if (left === right) return true
+  const a = parseEmailRef(left)
+  const b = parseEmailRef(right)
+  return (
+    a?.type === 'message' &&
+    b?.type === 'message' &&
+    a.accountId === b.accountId &&
+    a.folder === b.folder &&
+    a.uid === b.uid
+  )
+}
+
+/** flags 顺序不一致也不算变化，避免无意义地触发星标按钮重渲染。 */
+function sameFlags(left: readonly string[], right: readonly string[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every((flag) => right.includes(flag))
+  )
 }
 
 function DetailPage(): JSX.Element {
@@ -405,18 +456,28 @@ function DetailPage(): JSX.Element {
     dataUrl: string
   } | null>(null)
   const [viewer, setViewer] = useState<ImageViewerState | null>(null)
-  const [remoteData, setRemoteData] = useState<Map<string, string>>(
-    () => new Map(),
-  )
-  const [remoteBusy, setRemoteBusy] = useState(false)
-  const [remoteError, setRemoteError] = useState<string | null>(null)
   const [ref] = useState(
     () => new URLSearchParams(location.search).get('ref'),
+  )
+  // 助手回复请求：启动时从 query 取，已打开页面通过 mail:reply 事件取。
+  const [replyRequestId, setReplyRequestId] = useState<string | null>(() =>
+    replyRequestIdOf(new URLSearchParams(location.search).get('reply')),
   )
   const [accounts, setAccounts] = useState<AccountInfo[]>([])
   const [composeOpen, setComposeOpen] = useState(false)
   const [composeInline, setComposeInline] = useState(false)
   const frameRef = useRef<HTMLIFrameElement>(null)
+  // 回复请求消费在 effect 中异步执行；通过 ref 调用最新渲染的 startReply。
+  const startReplyRef = useRef<
+    (
+      mode: 'reply' | 'replyAll' | 'forward',
+      initial?: ReplyInitialContent,
+    ) => Promise<void>
+  >(async () => undefined)
+  // 同时收到 query 与事件时同一请求只处理一次。
+  const handledReplyRequestsRef = useRef(new Set<string>())
+  // 页面首次打开时按源邮件兜底查一次，覆盖事件早于页面订阅的竞态。
+  const replyFallbackCheckedRef = useRef(false)
   // 页面侧记录的引用展开状态；srcdoc 重建时用来恢复，不参与 React 渲染。
   const quoteOpenRef = useRef(false)
   // srcdoc 只在正文变化时重建；构建时读取最新的主题作为初始样式。
@@ -425,12 +486,17 @@ function DetailPage(): JSX.Element {
   // 消息监听只注册一次，点击占位加载时从这里取最新正文与引用。
   const dataRef = useRef<EmailDetailData | null>(null)
   dataRef.current = data
+  // 只采用最后一次状态刷新的结果，避免连续事件乱序覆盖成旧 flags。
+  const flagRefreshSeqRef = useRef(0)
   // 同一张图正在加载时忽略重复点击；成功后由新的正文替换占位。
   const inlineLoadingRef = useRef(new Set<string>())
   // 每封邮件只启动一轮自动补图；正文更新不会重启队列。
   const autoInlineStartedRef = useRef(false)
   // 已加载图片的数据；逐张替换 iframe 内的占位，不重建整篇正文。
   const inlinePatchesRef = useRef(new Map<string, string>())
+  // 已加载远程图片的数据；同样原位替换占位，iframe 重建时从 patch 恢复。
+  const remotePatchesRef = useRef(new Map<string, string>())
+  const remoteLoadingRef = useRef(new Set<string>())
 
   // 写信会话：与主页面共用同一套发送/草稿逻辑，但实例各自维护、互不干扰。
   const composeSession = useComposeSession({
@@ -459,14 +525,42 @@ function DetailPage(): JSX.Element {
       setError('缺少邮件引用：请从 WorkStudio 资源面板或侧栏列表打开邮件')
       return
     }
-    // 正文先显示；正文里的内嵌图以 pending 占位，随后逐张加载。
+    // 正文先显示；内嵌图以 pending 占位随后逐张加载，已缓存的远程图片
+    // 先静默取出，正文渲染时直接显示；未缓存的远程图保持占位等待点击。
     autoInlineStartedRef.current = false
     inlinePatchesRef.current = new Map()
+    remotePatchesRef.current = new Map()
+    remoteLoadingRef.current.clear()
+    let cancelled = false
     Promise.all([
       mailApi.bodyFast(ref, { markInlineCids: true }),
       mailApi.message(ref),
     ])
-      .then(([body, meta]) => {
+      .then(async ([body, meta]) => {
+        if (body.remoteImages.length > 0) {
+          try {
+            const cached = await pluginCall<{ images: RemoteImageResult[] }>(
+              'mail.remoteImages.load',
+              {
+                ref: body.ref,
+                urls: body.remoteImages.map((item) => item.src),
+                cachedOnly: true,
+              },
+            )
+            for (const image of cached.images ?? []) {
+              if (
+                image.url &&
+                image.dataUrl &&
+                image.dataUrl.startsWith('data:image/')
+              ) {
+                remotePatchesRef.current.set(image.url, image.dataUrl)
+              }
+            }
+          } catch {
+            // 缓存读取失败不阻塞正文；远程图继续显示可点击占位。
+          }
+        }
+        if (cancelled) return
         setData({
           ref: body.ref,
           header: body.header,
@@ -496,9 +590,113 @@ function DetailPage(): JSX.Element {
         }
       })
       .catch((reason: unknown) => {
-        setError(describeError(reason))
+        if (!cancelled) setError(describeError(reason))
       })
+    return () => {
+      cancelled = true
+    }
   }, [ref])
+
+  // 清掉启动参数，避免刷新页面时再次处理已消费的回复请求。
+  useEffect(() => {
+    const url = new URL(location.href)
+    if (!url.searchParams.has('reply')) return
+    url.searchParams.delete('reply')
+    history.replaceState(null, '', url)
+  }, [])
+
+  // 详情页已打开时宿主只激活标签，不刷新 URL；由插件事件通知取回复请求。
+  // 同时监听邮件状态变化（如助手改星标），重新读取元数据刷新当前旗帜。
+  useEffect(() => {
+    const bridge = workStudioBridge()
+    if (!bridge) return
+    const stop = bridge.onUpdate((update) => {
+      if (update.type !== 'event') return
+      if (update.domain !== 'email' || update.resource !== 'events') return
+      if (update.event === 'mail:changed') {
+        const payload = update.data as { reason?: unknown } | null
+        if (payload?.reason !== 'messages') return
+        const target = dataRef.current?.ref ?? ref
+        if (!target) return
+        const seq = ++flagRefreshSeqRef.current
+        void mailApi
+          .message(target)
+          .then((meta) => {
+            if (seq !== flagRefreshSeqRef.current) return
+            if (!sameMessageRef(dataRef.current?.ref ?? target, target)) return
+            setFlags((prev) =>
+              sameFlags(prev, meta.flags) ? prev : meta.flags,
+            )
+          })
+          .catch(() => undefined)
+        return
+      }
+      if (update.event !== 'mail:reply') return
+      const payload = update.data as
+        | { requestId?: unknown; ref?: unknown }
+        | null
+      const requestId = replyRequestIdOf(
+        typeof payload?.requestId === 'string' ? payload.requestId : null,
+      )
+      const sourceRef =
+        typeof payload?.ref === 'string' ? payload.ref.trim() : ''
+      if (!requestId || !sourceRef) return
+      const target = dataRef.current?.ref ?? ref
+      if (!target || !sameMessageRef(target, sourceRef)) return
+      setReplyRequestId(requestId)
+    })
+    void bridge.subscribe('email', 'events').catch(() => undefined)
+    return () => {
+      flagRefreshSeqRef.current += 1
+      stop()
+      bridge.unsubscribe('email', 'events')
+    }
+  }, [ref])
+
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const loadedRef = data?.ref ?? null
+  // 取走助手的回复请求并复用界面“回复”的同一套流程。
+  // 启动 query、mail:reply 事件与首次按源邮件兜底可能同时命中，靠请求 id 去重。
+  useEffect(() => {
+    if (!loadedRef) return
+    const requestId = replyRequestId
+    if (requestId) {
+      if (handledReplyRequestsRef.current.has(requestId)) return
+      handledReplyRequestsRef.current.add(requestId)
+    } else {
+      if (replyFallbackCheckedRef.current) return
+      replyFallbackCheckedRef.current = true
+    }
+    void mailApi.drafts
+      .replyRequest({
+        ref: loadedRef,
+        ...(requestId ? { id: requestId } : {}),
+      })
+      .then(async (request: ReplyRequestView | null) => {
+        if (!mountedRef.current || !request) return
+        if (!sameMessageRef(request.ref, loadedRef)) return
+        await startReplyRef.current(request.mode, {
+          ...(request.bodyText !== undefined
+            ? { text: request.bodyText }
+            : {}),
+          ...(request.bodyHtml !== undefined
+            ? { html: request.bodyHtml }
+            : {}),
+        })
+      })
+      .catch((reason: unknown) => {
+        if (mountedRef.current) {
+          toast.error(`准备回复失败：${describeError(reason)}`)
+        }
+      })
+  }, [loadedRef, replyRequestId, toast])
 
   // 回收站文件夹可能只靠 SPECIAL-USE 标志识别（名称未必叫 Trash），
   // 名称匹配不上时再查一次本地文件夹信息。
@@ -712,6 +910,59 @@ function DetailPage(): JSX.Element {
           })
         return
       }
+      if (payload.type === 'email-load-remote-image') {
+        const url = typeof payload.url === 'string' ? payload.url : ''
+        const current = dataRef.current
+        if (
+          !url ||
+          !current ||
+          !current.remoteImages.some((item) => item.src === url)
+        ) {
+          return
+        }
+        if (remoteLoadingRef.current.has(url)) return
+        remoteLoadingRef.current.add(url)
+        setInlineLoading((count) => count + 1)
+        void pluginCall<{ images: RemoteImageResult[] }>(
+          'mail.remoteImages.load',
+          { ref: current.ref, urls: [url] },
+        )
+          .then((result) => {
+            const image = result.images?.[0]
+            if (!image?.dataUrl || !image.dataUrl.startsWith('data:image/')) {
+              frameRef.current?.contentWindow?.postMessage(
+                { type: 'email-remote-load-failed', url },
+                '*',
+              )
+              toast.error(
+                `加载远程图片失败：${image?.error ?? '服务器未返回图片'}`,
+              )
+              return
+            }
+            remotePatchesRef.current.set(url, image.dataUrl)
+            frameRef.current?.contentWindow?.postMessage(
+              { type: 'email-remote-image', url, dataUrl: image.dataUrl },
+              '*',
+            )
+            if (image.cached === false) {
+              toast.warning(
+                '远程图片已显示，但未能写入缓存；下次打开需要重新加载',
+              )
+            }
+          })
+          .catch((reason: unknown) => {
+            frameRef.current?.contentWindow?.postMessage(
+              { type: 'email-remote-load-failed', url },
+              '*',
+            )
+            toast.error(`加载远程图片失败：${describeError(reason)}`)
+          })
+          .finally(() => {
+            remoteLoadingRef.current.delete(url)
+            setInlineLoading((count) => Math.max(0, count - 1))
+          })
+        return
+      }
       if (payload.type === 'email-open-image') {
         const image = viewerImageOf(payload)
         if (image) setViewer(image)
@@ -730,9 +981,7 @@ function DetailPage(): JSX.Element {
     if (!data?.html) return ''
     const html = prepareRemotePlaceholders(
       applyInlinePatches(
-        remoteData.size > 0
-          ? applyRemoteImages(data.html, remoteData)
-          : data.html,
+        applyRemoteImages(data.html, remotePatchesRef.current),
         inlinePatchesRef.current,
       ),
     )
@@ -742,7 +991,7 @@ function DetailPage(): JSX.Element {
       wrapQuotedContent(html, quoteOpenRef.current),
       themeRef.current,
     )
-  }, [data?.html, remoteData])
+  }, [data?.html])
 
   // iframe 加载完成后同步一次主题；主题切换时只改文档内样式，不重载文档。
   useEffect(() => {
@@ -792,9 +1041,6 @@ function DetailPage(): JSX.Element {
     budgetParts.push(`${overTotalImages} 张图片因本封总量超预算`)
   }
   const budgetSummary = budgetParts.join('，')
-  const remoteLoaded = data.remoteImages.filter((item) =>
-    remoteData.has(item.src),
-  ).length
 
   /** 操作结果统一走顶部 toast，不再占用正文区的 notice。 */
   function showNotice(kind: Notice['kind'], text: string): void {
@@ -817,10 +1063,7 @@ function DetailPage(): JSX.Element {
   const toggleFlag = async (): Promise<void> => {
     setBusy('flag')
     try {
-      await pluginCall('mail.markFlagged', {
-        refs: [data.ref],
-        flagged: !flagged,
-      })
+      await mailApi.markFlagged([data.ref], !flagged)
       setFlags((prev) =>
         flagged
           ? prev.filter((item) => item !== '\\Flagged')
@@ -1037,45 +1280,6 @@ function DetailPage(): JSX.Element {
     }
   }
 
-  const loadRemote = async (): Promise<void> => {
-    setRemoteBusy(true)
-    setRemoteError(null)
-    const loaded = new Map(remoteData)
-    const failed: string[] = []
-    try {
-      const urls = data.remoteImages.map((item) => item.src)
-      for (let offset = 0; offset < urls.length; offset += REMOTE_BATCH) {
-        const result = await pluginCall<{ images: RemoteImageResult[] }>(
-          'mail.remoteImages.load',
-          { ref: data.ref, urls: urls.slice(offset, offset + REMOTE_BATCH) },
-        )
-        for (const image of result.images) {
-          if (image.dataUrl) loaded.set(image.url, image.dataUrl)
-          else failed.push(image.url)
-        }
-      }
-      setRemoteData(loaded)
-      if (failed.length > 0) {
-        setRemoteError(
-          `${failed.length} 张远程图片加载失败，可能被服务器拒绝或类型不受支持。`,
-        )
-        showNotice(
-          'warning',
-          `已加载 ${loaded.size} 张图片，${failed.length} 张加载失败`,
-        )
-      } else if (loaded.size === 0) {
-        setRemoteError('远程图片加载失败。')
-      } else {
-        showNotice('ok', `已加载 ${loaded.size} 张远程图片`)
-      }
-    } catch (reason) {
-      setRemoteError(describeError(reason))
-      showNotice('danger', `加载远程图片失败：${describeError(reason)}`)
-    } finally {
-      setRemoteBusy(false)
-    }
-  }
-
   const actionOf = (item: AttachmentMeta): AttachmentAction => ({
     part: item.part,
     filename: item.filename || '(未命名附件)',
@@ -1085,6 +1289,7 @@ function DetailPage(): JSX.Element {
 
   const startReply = async (
     mode: 'reply' | 'replyAll' | 'forward',
+    initial?: ReplyInitialContent,
   ): Promise<void> => {
     setBusy('compose')
     try {
@@ -1105,7 +1310,7 @@ function DetailPage(): JSX.Element {
         throw new Error('请先在设置中添加并启用一个已开启 SMTP 发信的账号')
       }
       setAccounts(state.accounts)
-      const compose = composeFromMessage(
+      let compose = composeFromMessage(
         meta,
         mode,
         {
@@ -1114,6 +1319,11 @@ function DetailPage(): JSX.Element {
         },
         body,
       )
+      // 助手回复的正文放在引用块之前；收件人、主题与引用仍由与界面
+      // 回复相同的 composeFromMessage 生成。
+      if (initial && mode !== 'forward') {
+        compose = prependReplyContent(compose, initial)
+      }
       if (mode === 'forward') {
         const exported = await exportForwardAttachments(meta, {
           export: (input) =>
@@ -1145,6 +1355,8 @@ function DetailPage(): JSX.Element {
       setBusy(null)
     }
   }
+  // 回复请求由 effect 延后触发，渲染期间把最新会话状态绑到 ref 上。
+  startReplyRef.current = startReply
 
   const closeCompose = (): void => {
     if (composeSession.close()) {
@@ -1486,30 +1698,6 @@ function DetailPage(): JSX.Element {
               HTML 正文暂时不可用，已改用纯文本显示。
             </div>
           )}
-          {data.remoteImages.length > 0 && (
-            <div className="notice notice-action">
-              <ImageOff size={14} />
-              <span>
-                正文包含 {data.remoteImages.length} 张远程图片，默认不加载。
-                {remoteLoaded > 0 && `已加载 ${remoteLoaded} 张。`}
-              </span>
-              {remoteLoaded < data.remoteImages.length && (
-                <button
-                  className="btn btn-ghost"
-                  disabled={remoteBusy}
-                  onClick={() => void loadRemote()}
-                >
-                  {remoteBusy ? '正在加载…' : '显示图片'}
-                </button>
-              )}
-            </div>
-          )}
-          {remoteError && (
-            <div className="notice warning">
-              <AlertTriangle size={14} />
-              {remoteError}
-            </div>
-          )}
           {(clickableImages > 0 || unsupportedImages > 0) && (
             <div className="notice">
               <ShieldAlert size={14} />
@@ -1546,6 +1734,12 @@ function DetailPage(): JSX.Element {
                 for (const [contentId, dataUrl] of inlinePatchesRef.current) {
                   frame.postMessage(
                     { type: 'email-inline-image', contentId, dataUrl },
+                    '*',
+                  )
+                }
+                for (const [url, dataUrl] of remotePatchesRef.current) {
+                  frame.postMessage(
+                    { type: 'email-remote-image', url, dataUrl },
                     '*',
                   )
                 }
@@ -1960,6 +2154,41 @@ const IFRAME_SCRIPT = `
         return;
       }
     }
+    var remotePlaceholder = target && target.closest
+      ? target.closest('[data-remote-placeholder="true"]')
+      : null;
+    // 首次点击仍尝试加载图片；加载失败且包在外链里时，再次点击改为打开链接。
+    var remotePlaceholderLink = remotePlaceholder && remotePlaceholder.closest
+      ? remotePlaceholder.closest('a[data-email-link="true"]')
+      : null;
+    var remoteFailedLink =
+      remotePlaceholderLink &&
+      remotePlaceholder.getAttribute('data-remote-state') === 'failed';
+    if (remotePlaceholder && !remoteFailedLink) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (remotePlaceholder.getAttribute('data-remote-state') === 'loading') {
+        return;
+      }
+      var remoteUrl = remotePlaceholder.getAttribute('data-remote-url') || '';
+      if (remoteUrl.slice(0, 7).toLowerCase() !== 'http://' &&
+          remoteUrl.slice(0, 8).toLowerCase() !== 'https://') {
+        return;
+      }
+      remotePlaceholder.setAttribute('data-remote-state', 'loading');
+      remotePlaceholder.setAttribute('aria-busy', 'true');
+      if (
+        remotePlaceholder.getAttribute('data-remote-placeholder-size') !==
+        'compact'
+      ) {
+        remotePlaceholder.textContent = '正在加载图片…';
+      }
+      parent.postMessage({
+        type: 'email-load-remote-image',
+        url: remoteUrl
+      }, '*');
+      return;
+    }
     var anchor = target && target.closest
       ? target.closest('a[data-email-link="true"]')
       : null;
@@ -2030,6 +2259,66 @@ const IFRAME_SCRIPT = `
       images[i].removeAttribute('aria-busy');
     }
   }
+  // 远程图片加载成功：把占位原位换成真实图片，恢复原图宽高、样式与替代文字。
+  function applyRemoteImage(url, dataUrl) {
+    var key = String(url || '');
+    if (!key) return;
+    if (
+      typeof dataUrl !== 'string' ||
+      dataUrl.slice(0, 11).toLowerCase() !== 'data:image/'
+    ) {
+      return;
+    }
+    var placeholders = document.querySelectorAll(
+      '.email-remote-placeholder[data-remote-url]'
+    );
+    for (var i = 0; i < placeholders.length; i++) {
+      var placeholder = placeholders[i];
+      if (placeholder.getAttribute('data-remote-url') !== key) continue;
+      if (!placeholder.parentNode) continue;
+      var image = document.createElement('img');
+      image.setAttribute('src', dataUrl);
+      image.setAttribute('data-remote-url', key);
+      var alt = placeholder.getAttribute('data-remote-alt') || '';
+      if (alt) image.setAttribute('alt', alt);
+      var attributes = ['width', 'height', 'style', 'title'];
+      for (var j = 0; j < attributes.length; j++) {
+        var name = attributes[j];
+        var value = placeholder.getAttribute('data-remote-' + name);
+        if (value !== null && value !== '') image.setAttribute(name, value);
+      }
+      placeholder.parentNode.replaceChild(image, placeholder);
+    }
+    report();
+  }
+  // 远程图片加载失败：普通占位再次点击重试；位于外链内的占位改为打开链接。
+  function restoreRemoteImage(url) {
+    var key = String(url || '');
+    if (!key) return;
+    var placeholders = document.querySelectorAll(
+      '.email-remote-placeholder[data-remote-url]'
+    );
+    for (var i = 0; i < placeholders.length; i++) {
+      var placeholder = placeholders[i];
+      if (placeholder.getAttribute('data-remote-url') !== key) continue;
+      placeholder.setAttribute('data-remote-state', 'failed');
+      placeholder.removeAttribute('aria-busy');
+      var linked = placeholder.closest
+        ? placeholder.closest('a[data-email-link="true"]')
+        : null;
+      var failedLabel = linked
+        ? '远程图片加载失败，点击打开链接'
+        : '远程图片加载失败，点击重试';
+      placeholder.setAttribute('aria-label', failedLabel);
+      placeholder.setAttribute('title', failedLabel);
+      if (
+        placeholder.getAttribute('data-remote-placeholder-size') !== 'compact'
+      ) {
+        placeholder.textContent = failedLabel;
+      }
+    }
+    report();
+  }
   window.addEventListener('message', function (event) {
     if (event.source !== parent) return;
     var payload = event.data || {};
@@ -2043,6 +2332,13 @@ const IFRAME_SCRIPT = `
     }
     if (payload.type === 'email-inline-load-failed') {
       restoreInlineImage(payload.contentId, payload.state);
+    }
+    if (payload.type === 'email-remote-image') {
+      applyRemoteImage(payload.url, payload.dataUrl);
+      return;
+    }
+    if (payload.type === 'email-remote-load-failed') {
+      restoreRemoteImage(payload.url);
     }
   });
   document.addEventListener('click', onClick, true);
@@ -2150,6 +2446,28 @@ img[data-inline-state], img[data-remote-src] {
   background-repeat: no-repeat;
   background-position: center;
   background-size: 55% 55%;
+}
+/* 远程图片占位：点击只加载这一张，悬停高亮提示可交互。 */
+.email-remote-placeholder { cursor: pointer; }
+.email-remote-placeholder:hover {
+  outline: 2px solid #4f6bed;
+  outline-offset: 2px;
+}
+.email-remote-placeholder[data-remote-state="loading"] {
+  cursor: progress;
+  animation: email-inline-loading-pulse 1.2s ease-in-out infinite;
+}
+.email-remote-placeholder[data-remote-state="loading"]:not([data-remote-placeholder-size="compact"]) {
+  padding-left: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%2371717a'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 10px center;
+  background-size: 16px 16px;
+}
+.email-remote-placeholder[data-remote-state="loading"][data-remote-placeholder-size="compact"] {
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%2371717a'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-position: center;
+  background-size: 60% 60%;
 }
 /* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
 img[data-inline-state="over_budget"],
@@ -2280,6 +2598,28 @@ img[data-inline-state], img[data-remote-src] {
   background-repeat: no-repeat;
   background-position: center;
   background-size: 55% 55%;
+}
+/* 远程图片占位：点击只加载这一张，悬停高亮提示可交互。 */
+.email-remote-placeholder { cursor: pointer; }
+.email-remote-placeholder:hover {
+  outline: 2px solid #8ea2ff;
+  outline-offset: 2px;
+}
+.email-remote-placeholder[data-remote-state="loading"] {
+  cursor: progress;
+  animation: email-inline-loading-pulse 1.2s ease-in-out infinite;
+}
+.email-remote-placeholder[data-remote-state="loading"]:not([data-remote-placeholder-size="compact"]) {
+  padding-left: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 10px center;
+  background-size: 16px 16px;
+}
+.email-remote-placeholder[data-remote-state="loading"][data-remote-placeholder-size="compact"] {
+  background-image: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='24'%20height='24'%20viewBox='0%200%2024%2024'%3E%3Cg%3E%3CanimateTransform%20attributeName='transform'%20type='rotate'%20from='0%2012%2012'%20to='360%2012%2012'%20dur='0.9s'%20repeatCount='indefinite'/%3E%3Ccircle%20cx='12'%20cy='12'%20r='9'%20fill='none'%20stroke='%23a1a1aa'%20stroke-width='3'%20stroke-dasharray='40%2016'/%3E%3C/g%3E%3C/svg%3E");
+  background-position: center;
+  background-size: 60% 60%;
 }
 /* 超预算或失败占位：点击后按需加载这一张，悬停给出与图片查看一致的高亮。 */
 img[data-inline-state="over_budget"],

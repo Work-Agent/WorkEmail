@@ -151,8 +151,22 @@ export async function syncFolder(
     const needBackfill = !firstSync && knownCount < targetCount
     const cursorPastLocal =
       index !== null && index.uidNext > lastSyncedUid + 1
-    // UIDNEXT 不可用时无法判断是否有新增，不能走早退；必须每次对比
-    // SEARCH ALL 的 UID 列表（见下方 !uidNextKnown 分支）。
+    // 阿里企业邮实测：新邮件刚投递时 STATUS 的 messages 已经 +1，但
+    // UIDNEXT 仍是旧值（滞后于实际分配的新 UID）。只按 UIDNEXT 判断会在
+    // 这里误判“无新增”直接早退：侧栏计数被校准了，新邮件却没拉取、
+    // 也不会触发 mail:new。计数增长但 UIDNEXT 没前进时改走 SEARCH ALL
+    // 补齐缺失 UID（与服务器不返回 UIDNEXT 时的降级路径一致）。
+    const countGrew =
+      !firstSync &&
+      index !== null &&
+      typeof status?.messages === 'number' &&
+      status.messages > index.totalCount
+    const uidNextStalled =
+      uidNextKnown && index !== null && uidNext <= index.uidNext
+    const reconcileMissingUids =
+      !uidNextKnown || (countGrew && uidNextStalled)
+    // UIDNEXT 不可用或计数增长与游标不一致时不能早退；必须对比
+    // SEARCH ALL 的 UID 列表（见下方分支）。
     if (
       !firstSync &&
       index &&
@@ -160,7 +174,8 @@ export async function syncFolder(
       uidNext <= index.uidNext &&
       !cursorPastLocal &&
       !needBackfill &&
-      vanished.length === 0
+      vanished.length === 0 &&
+      !countGrew
     ) {
       await touchFolder(
         store,
@@ -224,9 +239,16 @@ export async function syncFolder(
           serverTotal ?? '未知'
         } 窗口=${targetCount} 本地=${knownCount} 拉取=${fetched.length}`,
       )
-    } else if (!uidNextKnown) {
-      // 拿不到 UIDNEXT 时无法用游标判断新增：对比 SEARCH ALL 的真实 UID
-      // 列表，只拉本地缺失的 UID。软删行也算已知，避免重新拉回。
+    } else if (reconcileMissingUids) {
+      if (countGrew && uidNextStalled) {
+        log(
+          `文件夹计数增加但 UIDNEXT 未前进（${
+            index?.totalCount ?? 0
+          } → ${status?.messages ?? '?'}，UIDNEXT=${uidNext}），改用 SEARCH ALL 补查：${folder}`,
+        )
+      }
+      // 无法信任 UIDNEXT 判断新增：对比 SEARCH ALL 的真实 UID 列表，
+      // 只拉本地缺失的 UID。软删行也算已知，避免重新拉回。
       const uids = await searchAllUids(client, log)
       const knownUids = new Set([
         ...existingUids,

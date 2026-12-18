@@ -20,10 +20,17 @@ const PLUGIN_ID = 'email'
  */
 const AGENT_COMMANDS = new Map([
   ['email.drafts.compose', { maxGrant: undefined }],
+  // 只打开带引用的回复浮窗并预填内容；不发送、不落草稿。
+  ['email.drafts.reply', { maxGrant: undefined }],
   ['email.drafts.delete', { maxGrant: 'once' }],
   ['email.mail.delete', { maxGrant: 'once' }],
+  // 只改邮件星标（\Flagged），不发送、不移动，因此不需要授权卡。
+  ['email.mail.markFlagged', { maxGrant: undefined }],
+  // 只读本地联系人，不新增/修改/删除，也不访问网络，因此不需要授权卡。
+  ['email.contacts.search', { maxGrant: undefined }],
   // 只读、纯本地：不下载、不访问网络，因此不需要授权卡。
   ['email.attachment.locate', { maxGrant: undefined }],
+  ['email.saved.locate', { maxGrant: undefined }],
 ])
 
 let failed = 0

@@ -88,38 +88,40 @@ test('单张与总量超过编辑器同款限制时报错', () => {
   big.set(PNG)
   assert.throws(
     () => prepareInlineImages('<img src="inline:1">', [imageOf(big, 'big.png')]),
-    /超过 1 MB/,
+    /超过 5 MB/,
   )
 
-  const each = new Uint8Array(800 * 1024)
+  const each = new Uint8Array(4 * 1024 * 1024)
   each.set(PNG)
-  const many = [
-    imageOf(each, 'a.png'),
-    imageOf(each, 'b.png'),
-    imageOf(each, 'c.png'),
-    imageOf(each, 'd.png'),
-  ]
+  const many = Array.from({ length: 6 }, (_, index) =>
+    imageOf(each, `${index}.png`),
+  )
   assert.ok(each.byteLength * many.length > MAX_INLINE_IMAGE_TOTAL_BYTES)
   assert.throws(
-    () =>
-      prepareInlineImages(
-        '<img src="inline:1"><img src="inline:2"><img src="inline:3"><img src="inline:4">',
-        many,
-      ),
-    /总大小超过 3 MB/,
+    () => prepareInlineImages('<img src="inline:1">', many),
+    /总大小超过 20 MB/,
   )
+
+  // 数量不设上限：51 张小图仍可正常生成草稿。
+  const manySmall = Array.from({ length: 51 }, (_, index) =>
+    imageOf(PNG, `${index}.png`),
+  )
+  const placeholders = Array.from(
+    { length: 51 },
+    (_, index) => `<img src="inline:${index + 1}">`,
+  ).join('')
+  const manyResult = prepareInlineImages(placeholders, manySmall)
+  assert.equal(manyResult.used, 51)
 })
 
 test('替换后正文超过草稿上限时报错', () => {
-  const text = 'a'.repeat(4 * 1024 * 1024)
-  const nearLimit = new Uint8Array(MAX_INLINE_IMAGE_BYTES)
-  nearLimit.set(PNG)
+  const text = 'a'.repeat(MAX_DRAFT_HTML_BYTES)
   assert.throws(
     () =>
       prepareInlineImages(`<p>${text}</p><img src="inline:1">`, [
-        imageOf(nearLimit, 'big.png'),
+        imageOf(PNG, 'small.png'),
       ]),
-    /正文超过 5 MB/,
+    /正文超过 32 MB/,
   )
 })
 

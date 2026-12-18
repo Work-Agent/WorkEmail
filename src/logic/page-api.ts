@@ -36,12 +36,22 @@ import {
   isTrashFolder,
   isTrashFolderName,
 } from '../shared/folders'
-import { accountDirName, type BodyCacheLike } from './store/body-cache'
+import {
+  MAX_BODY_HTML_BYTES,
+  MAX_INLINE_IMAGE_BYTES,
+} from '../shared/limits'
+import {
+  accountDirName,
+  remoteImageCacheRelativePath,
+  type BodyCacheLike,
+} from './store/body-cache'
+import { inlineResourceKey, remoteResourceKey } from './resource-keys'
 import type {
   FolderState,
   MailQuery,
   MailRef,
   MailStore,
+  MessageResourceInput,
 } from './store/store'
 import {
   ACCOUNTS_KEY,
@@ -60,8 +70,8 @@ import {
   normalizeContentId,
   normalizeImageType,
 } from './mime/inline-image'
-import { sanitizeEmailHtml } from './mime/sanitize'
 import { bodyViewOf } from './body-view'
+import { sha256Hex, sha256RegularFile } from './content-hash'
 import {
   loadRemoteImage,
   MAX_REMOTE_URL_LENGTH,
@@ -104,12 +114,12 @@ export const EMAIL_COMMANDS = {
   'mail.bodies.plan': { summary: '统计待同步正文数量' },
   'mail.bodies.sync': { summary: '启动正文同步' },
   'mail.bodies.cancel': { summary: '取消正文同步' },
-  'mail.cache.stats': { summary: '统计正文缓存占用' },
+  'mail.cache.stats': { summary: '统计正文与图片缓存占用' },
   'mail.cache.clear': { summary: '清理正文缓存' },
   'mail.attachmentDir.get': { summary: '读取附件下载目录设置' },
   'mail.attachmentDir.save': { summary: '保存附件下载目录设置' },
   'mail.markRead': { summary: '标记已读/未读' },
-  'mail.markFlagged': { summary: '标记星标' },
+  'mail.markFlagged': { summary: '给邮件加星标或取消星标' },
   'mail.move': { summary: '移动邮件' },
   'mail.delete': { summary: '删除邮件' },
   'mail.attachment.saveTo': { summary: '另存附件' },
@@ -122,13 +132,16 @@ export const EMAIL_COMMANDS = {
   'mail.tempImage.write': { summary: '写入写信内嵌图片' },
   'mail.tempImage.clear': { summary: '清理写信临时图片' },
   'mail.send': { summary: '发送邮件' },
-  'mail.remoteImages.load': { summary: '按需加载远程图片' },
+  'mail.remoteImages.load': { summary: '按需加载远程图片（缓存优先）' },
   'mail.account.save': { summary: '保存邮件账号' },
   'mail.account.remove': { summary: '删除邮件账号' },
   'mail.account.test': { summary: '测试邮件账号连接' },
   'mail.secrets.status': { summary: '读取密钥服务状态' },
   'contacts.list': { summary: '列出联系人' },
-  'contacts.search': { summary: '搜索联系人' },
+  'contacts.search': {
+    summary:
+      '搜索联系人（只读）：按姓名或邮箱查找邮箱地址；第 4 个位置参数固定传 email://，搜索词用 --text 传，可选 --account 限定账号、--limit 限制数量（默认 20，最多 50）',
+  },
   'contacts.save': { summary: '保存联系人' },
   'contacts.delete': { summary: '删除联系人' },
   'contacts.touch': { summary: '更新联系人最近使用时间' },
@@ -137,8 +150,14 @@ export const EMAIL_COMMANDS = {
   // 只落本地库、不发送；页面写信仍走 drafts.save。
   'drafts.compose': {
     summary:
-      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 逗号分隔；body 为纯文本（text 同义），html 为富文本（支持格式与插图，见技能说明）；inlineImages 为正文图片（file:// 地址，逗号分隔，正文用 <img src="inline:1"> 占位）；attachments 为普通附件（工作区文件，最多 20 个）',
+      '保存本地邮件草稿（不发送）；account 必填，to/cc/bcc 多个地址用换行分隔（可写实际换行或 \\n，支持 称呼 <地址>，姓名中的逗号不会拆分）；body 为纯文本（text 同义），html 为富文本（支持格式与插图，见技能说明）；inlineImages 为正文图片（file:// 地址，逗号分隔，正文用 <img src="inline:1"> 占位）；attachments 为普通附件（工作区文件，最多 20 个）',
   },
+  // 助手回复：不落草稿，打开原邮件详情页并预填带引用的回复浮窗。
+  'drafts.reply': {
+    summary:
+      '在指定邮件详情页打开带引用的回复窗口并预填回复正文（不发送、不保存草稿）；第 4 个位置参数为原邮件引用；mode 为 reply（默认）或 replyAll；body 为纯文本回复（text 同义），html 为富文本回复（同时传时按 html 显示）',
+  },
+  'drafts.replyRequest': { summary: '取出详情页待处理的助手回复请求' },
   'drafts.saveRemote': { summary: '保存草稿到服务器草稿箱' },
   'drafts.list': { summary: '列出草稿' },
   'drafts.get': { summary: '读取草稿' },
@@ -157,8 +176,11 @@ const MAX_BATCH_REFS = 500
 const MAX_SEARCH_TEXT = 500
 /** 预览图硬上限：超过只允许保存，不返回 data URL。 */
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
-const MAX_REMOTE_BATCH = 20
 const REMOTE_CONCURRENCY = 4
+/** 助手回复请求只在内存暂存，等待详情页取走；过期自动丢弃。 */
+const REPLY_REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/
+const REPLY_REQUEST_TTL_MS = 5 * 60_000
+const MAX_PENDING_REPLIES = 20
 
 /** `mail:changed` 事件的触发原因；不含邮件内容。 */
 export type EmailListChangeReason =
@@ -192,7 +214,13 @@ export interface EmailPageApiDeps {
   /** 移动/永久删除后清理源邮件正文缓存；缓存统计与手动清理也走这里。 */
   bodyCache: Pick<
     BodyCacheLike,
-    'removeMany' | 'usage' | 'removeAccount' | 'clearAll'
+    | 'move'
+    | 'removeMany'
+    | 'usage'
+    | 'removeAccount'
+    | 'clearAll'
+    | 'readRemoteImage'
+    | 'writeRemoteImage'
   >
   /** 插件数据目录；禁止把附件保存到这里。 */
   dataDir: string
@@ -235,6 +263,12 @@ export interface EmailPageApiDeps {
    * 页面已打开时事件通道已负责载入，这里只负责激活标签。
    */
   openSelfPage?: (input: PluginPageOpenInput) => Promise<void>
+  /**
+   * 助手发起回复时通知详情页：详情页已打开时宿主只激活标签，
+   * 不会重新加载或更新 URL，只能通过事件让页面取回复请求并弹出浮窗。
+   * 事件只含请求 id 与邮件引用，不含回复正文。
+   */
+  notifyReplyRequested?: (event: { requestId: string; ref: string }) => void
   /** 测试注入 SMTP 投递；生产环境不传，走 nodemailer。 */
   deliver?: SendDeliver
 }
@@ -285,6 +319,24 @@ export interface DraftView extends Omit<DraftRow, 'attachments'> {
   attachments: DraftAttachmentView[]
 }
 
+export type ReplyRequestMode = 'reply' | 'replyAll'
+
+/** 详情页取走的助手回复请求；正文由页面填入回复浮窗。 */
+export interface ReplyRequestView {
+  id: string
+  ref: string
+  mode: ReplyRequestMode
+  bodyText?: string
+  bodyHtml?: string
+}
+
+/** drafts.reply 的返回值；只确认页面已打开，不包含正文。 */
+export interface ReplyOpenResult {
+  ref: string
+  mode: ReplyRequestMode
+  opened: true
+}
+
 interface MessageTarget {
   ref: MailRef
   flags: string[]
@@ -308,6 +360,8 @@ function withAccountWrite<T>(task: () => Promise<T>): Promise<T> {
 export function createEmailPageApi(
   deps: EmailPageApiDeps,
 ): EmailPageApi {
+  // 助手回复请求只存在内存中：详情页取走后立即删除，避免重复弹窗。
+  const pendingReplies = new Map<string, PendingReply>()
   // 异常退出可能留下写信临时图片；启动时清理超过 24 小时的文件。
   void cleanupTempImages(deps.tempDir).catch((error: unknown) => {
     deps.log(`清理写信临时图片失败：${describeError(error)}`)
@@ -713,8 +767,14 @@ export function createEmailPageApi(
       const attachment = attachmentOf(payload, part)
       const size = await saveAttachment(deps, ref, part, destination)
       if (!attachment.isInline) {
+        const contentSha256 = await sha256RegularFile(destination)
         await deps.store
-          .setAttachmentSaved(ref, part, destination)
+          .setAttachmentSaved(
+            ref,
+            part,
+            destination,
+            contentSha256 ?? undefined,
+          )
           .catch((error: unknown) => {
             deps.log(`附件保存路径写入失败：${describeError(error)}`)
           })
@@ -828,6 +888,9 @@ export function createEmailPageApi(
         images.find((item) => item.contentId === contentId) ??
         images.find((item) => item.contentId.toLowerCase() === key)
       if (!image) throw new Error('图片不在当前邮件的内嵌图片中')
+      // 以正文中的原始 cid 为准，避免仅大小写不同的入参覆盖台账元数据。
+      const canonicalContentId =
+        normalizeContentId(image.contentId) || contentId
       const decoded = decodeImageDataUrl(image.dataUrl)
       // 附件表里的原始文件名比 alt 更贴近用户预期。
       const attachment = payload.attachments.find(
@@ -838,12 +901,33 @@ export function createEmailPageApi(
         decoded.extension,
       )
       const size = await writeBytesAtomically(decoded.bytes, destination)
+      const savedAt = Date.now()
+      await deps.store
+        .upsertResources(ref, [
+          {
+            resourceKey: inlineResourceKey(canonicalContentId),
+            kind: 'inline',
+            contentId: canonicalContentId,
+            ...(attachment?.part ? { part: attachment.part } : {}),
+            filename: name,
+            contentType: decoded.contentType,
+            size,
+            savedPath: destination,
+            savedAt,
+            contentSha256: sha256Hex(decoded.bytes),
+          },
+        ])
+        .catch((error: unknown) => {
+          deps.log(
+            `内嵌图片保存路径写入失败：UID ${ref.uid} ${describeError(error)}`,
+          )
+        })
       return { saved: true, name, size }
     },
 
     /**
      * 超出自动预算的内嵌图片按需加载：只取这一张，成功后写回正文缓存，
-     * 下次打开邮件直接命中缓存；远程图片仍走各自的授权流程。
+     * 下次打开邮件直接命中缓存；远程图片由 mail.remoteImages.load 单独处理。
      */
     'mail.inlineImages.load': async (input) => {
       const raw = objectOf(input)
@@ -885,6 +969,26 @@ export function createEmailPageApi(
         decoded.extension,
       )
       const size = await writeBytesAtomically(decoded.bytes, destination)
+      const savedAt = Date.now()
+      await deps.store
+        .upsertResources(ref, [
+          {
+            resourceKey: remoteResourceKey(url),
+            kind: 'remote',
+            url,
+            filename: name,
+            contentType: decoded.contentType,
+            size,
+            savedPath: destination,
+            savedAt,
+            contentSha256: sha256Hex(decoded.bytes),
+          },
+        ])
+        .catch((error: unknown) => {
+          deps.log(
+            `远程图片保存路径写入失败：UID ${ref.uid} ${describeError(error)}`,
+          )
+        })
       return { saved: true, name, size }
     },
 
@@ -967,6 +1071,7 @@ export function createEmailPageApi(
         return await sendMail(
           {
             dataDir: deps.dataDir,
+            store: deps.store,
             connection: (id) => deps.engine.connection(id),
             sync: (id, folder) => deps.engine.sync(id, folder),
             log: (message) => deps.log(message),
@@ -1048,6 +1153,83 @@ export function createEmailPageApi(
       )
     },
 
+    // 助手回复：不落草稿，打开原邮件详情页并等待页面取走回复内容。
+    'drafts.reply': async (input): Promise<ReplyOpenResult> => {
+      const parsed = await replyRequestInputOf(deps, objectOf(input))
+      if (!deps.openSelfPage) throw new Error('宿主未提供页面打开能力')
+      const requestId = randomUUID()
+      prunePendingReplies(pendingReplies)
+      while (pendingReplies.size >= MAX_PENDING_REPLIES) {
+        const oldest = pendingReplies.keys().next().value
+        if (oldest === undefined) break
+        pendingReplies.delete(oldest)
+      }
+      pendingReplies.set(requestId, {
+        id: requestId,
+        ...parsed,
+        createdAt: Date.now(),
+      })
+      try {
+        await deps.openSelfPage({
+          surface: 'content',
+          ref: parsed.ref,
+          query: { reply: requestId },
+        })
+      } catch (error) {
+        pendingReplies.delete(requestId)
+        throw error
+      }
+      // 详情页已打开时宿主只激活标签、不更新 URL；用事件通知页面来取请求。
+      // 新打开的页面由 query 中的 requestId 兜底；事件不携带正文。
+      deps.notifyReplyRequested?.({
+        requestId,
+        ref: parsed.ref,
+      })
+      return { ref: parsed.ref, mode: parsed.mode, opened: true }
+    },
+
+    'drafts.replyRequest': async (input): Promise<ReplyRequestView | null> => {
+      const raw = objectOf(input)
+      prunePendingReplies(pendingReplies)
+      const rawId = optionalString(raw['id'])
+      if (rawId !== null && !REPLY_REQUEST_ID_PATTERN.test(rawId)) {
+        throw new Error('回复请求 id 不正确')
+      }
+      const sourceRef =
+        raw['ref'] === undefined || raw['ref'] === null || raw['ref'] === ''
+          ? null
+          : messageRefOf(raw['ref'])
+      const ref = sourceRef
+        ? messageRef(sourceRef.accountId, sourceRef.folder, sourceRef.uid)
+        : null
+      if (!rawId && !ref) throw new Error('缺少回复请求参数')
+      let matched: PendingReply | undefined
+      if (rawId) {
+        const item = pendingReplies.get(rawId)
+        // 带 ref 时校验来源邮件，避免不同详情页误取请求。
+        if (!item || (ref && item.ref !== ref)) return null
+        matched = item
+      } else {
+        // 页面刚挂载时的兜底：同一邮件只保留最新一条待处理请求。
+        for (const item of pendingReplies.values()) {
+          if (item.ref === ref) matched = item
+        }
+      }
+      if (!matched) return null
+      pendingReplies.delete(matched.id)
+      return {
+        id: matched.id,
+        ref: matched.ref,
+        mode: matched.mode,
+        ...(matched.bodyText !== undefined
+          ? { bodyText: matched.bodyText }
+          : {}),
+        ...(matched.bodyHtml !== undefined
+          ? { bodyHtml: matched.bodyHtml }
+          : {}),
+      }
+    },
+
     'drafts.saveRemote': async (input): Promise<DraftRemoteResult> => {
       const raw = objectOf(input)
       const draft = await draftInputOf(deps, raw)
@@ -1106,7 +1288,21 @@ export function createEmailPageApi(
       const payload = await readPayload(deps, ref)
       const allowed = remoteUrlsOf(payload)
       const requested = remoteUrlsOfInput(raw['urls'], allowed)
-      return { images: await loadRemoteImages(requested, allowed) }
+      const cachedOnly = raw['cachedOnly'] === true
+      return {
+        images: await loadRemoteImages(
+          deps,
+          {
+            accountId: ref.accountId,
+            folder: ref.folder,
+            uid: ref.uid,
+          },
+          payload.uidValidity,
+          requested,
+          allowed,
+          cachedOnly,
+        ),
+      }
     },
 
     'mail.account.save': async (input): Promise<AccountSaveResult> => {
@@ -1309,7 +1505,7 @@ async function previewAttachment(
   }
 }
 
-const MAX_TEMP_IMAGE_BYTES = 5 * 1024 * 1024
+const MAX_TEMP_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES
 const TEMP_IMAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000
 
 
@@ -1467,11 +1663,8 @@ async function saveAttachment(
 /** 只信任清洗后的 HTML：页面传入的 URL 必须逐字命中该集合。 */
 function remoteUrlsOf(payload: EmailBodyPayload): Set<string> {
   if (!payload.body.html) return new Set()
-  const sanitized = sanitizeEmailHtml(payload.body.html, {
-    inlineImages: payload.body.inlineImages ?? [],
-    inlineImagesSkipped: payload.body.inlineImagesSkipped ?? [],
-  })
-  return new Set(sanitized.remoteImages.map((item) => item.src))
+  // 与详情页使用同一套清洗与超大附件剥离，只允许正文真正展示的远程图片。
+  return new Set(bodyViewOf(payload).remoteImages.map((item) => item.src))
 }
 
 function remoteUrlsOfInput(
@@ -1479,12 +1672,9 @@ function remoteUrlsOfInput(
   allowed: Set<string>,
 ): string[] {
   if (value === undefined || value === null) {
-    return [...allowed].slice(0, MAX_REMOTE_BATCH)
+    return [...allowed]
   }
   if (!Array.isArray(value)) throw new Error('图片地址格式不正确')
-  if (value.length > MAX_REMOTE_BATCH) {
-    throw new Error(`一次最多加载 ${MAX_REMOTE_BATCH} 张图片`)
-  }
   const seen = new Set<string>()
   const result: string[] = []
   for (const item of value) {
@@ -1498,15 +1688,63 @@ function remoteUrlsOfInput(
 }
 
 type RemoteImageResult =
-  | RemoteImageLoaded
+  | {
+      url: string
+      dataUrl: string
+      contentType: string
+      size: number
+      cached: boolean
+    }
+  | { url: string; cached: false }
   | { url: string; error: string }
 
+/**
+ * 远程图片加载：缓存命中直接复用；未命中且非 cachedOnly 时走安全下载器，
+ * 成功后写入 cache/，写缓存失败不影响本次显示。
+ */
 async function loadRemoteImages(
+  deps: EmailPageApiDeps,
+  ref: MailRef,
+  uidValidity: number,
   urls: string[],
   allowed: Set<string>,
+  cachedOnly: boolean,
 ): Promise<RemoteImageResult[]> {
   const results = new Array<RemoteImageResult>(urls.length)
+  const resourceUpdates: MessageResourceInput[] = []
   let cursor = 0
+
+  const recordCached = (
+    url: string,
+    contentType: string,
+    size: number,
+    fetchedAt: number,
+  ): void => {
+    resourceUpdates.push({
+      resourceKey: remoteResourceKey(url),
+      kind: 'remote',
+      url,
+      contentType,
+      size,
+      cachePath: remoteImageCacheRelativePath(ref, url),
+      cacheState: 'cached',
+      uidValidity,
+      fetchedAt,
+      lastError: null,
+    })
+  }
+  const recordFailed = (url: string, message: string): void => {
+    resourceUpdates.push({
+      resourceKey: remoteResourceKey(url),
+      kind: 'remote',
+      url,
+      cachePath: null,
+      cacheState: 'failed',
+      uidValidity,
+      fetchedAt: null,
+      lastError: message,
+    })
+  }
 
   const worker = async (): Promise<void> => {
     for (;;) {
@@ -1518,8 +1756,53 @@ async function loadRemoteImages(
         continue
       }
       try {
-        results[index] = await loadRemoteImage(url)
+        const cached = await deps.bodyCache
+          .readRemoteImage(ref, uidValidity, url)
+          .catch(() => null)
+        if (cached) {
+          recordCached(
+            url,
+            cached.contentType,
+            cached.size,
+            cached.fetchedAt,
+          )
+          results[index] = {
+            url: cached.url,
+            dataUrl: cached.dataUrl,
+            contentType: cached.contentType,
+            size: cached.size,
+            cached: true,
+          }
+          continue
+        }
+        if (cachedOnly) {
+          results[index] = { url, cached: false }
+          continue
+        }
+        const loaded: RemoteImageLoaded = await loadRemoteImage(url)
+        let cachedWrite = false
+        try {
+          cachedWrite = await deps.bodyCache.writeRemoteImage(
+            ref,
+            uidValidity,
+            loaded,
+          )
+        } catch {
+          cachedWrite = false
+        }
+        if (cachedWrite) {
+          recordCached(
+            url,
+            loaded.contentType,
+            loaded.size,
+            Date.now(),
+          )
+        } else {
+          recordFailed(url, '远程图片缓存写入失败')
+        }
+        results[index] = { ...loaded, cached: cachedWrite }
       } catch (error) {
+        recordFailed(url, describeError(error))
         results[index] = { url, error: describeError(error) }
       }
     }
@@ -1531,6 +1814,15 @@ async function loadRemoteImages(
       () => worker(),
     ),
   )
+  if (resourceUpdates.length > 0) {
+    await deps.store.upsertResources(ref, resourceUpdates).catch(
+      (error: unknown) => {
+        deps.log(
+          `远程图片资源状态写入失败：UID ${ref.uid} ${describeError(error)}`,
+        )
+      },
+    )
+  }
   return results
 }
 
@@ -1658,7 +1950,11 @@ async function setFlag(
   }
 }
 
-/** 返回实际移动的封数；源文件夹本地行在服务器确认后删除。 */
+/**
+ * 返回实际移动的封数。服务器确认 MOVE 后，按返回的 uidMap 把本地
+ * messages 行、message_resources（含保存路径/内容哈希）与正文缓存迁移到
+ * 目标位置；拿不到目标 UID 的条目退回旧逻辑清理源行，等待下次同步重建。
+ */
 async function moveTargets(
   deps: EmailPageApiDeps,
   targets: MessageTarget[],
@@ -1677,11 +1973,60 @@ async function moveTargets(
       { readOnly: false },
     )
     if (result === false) throw new Error('服务器拒绝移动邮件')
-    const refs = group.map((item) => item.ref)
-    await deps.store.removeMessages(refs, 'expunge')
-    await deps.bodyCache.removeMany(refs).catch((error: unknown) => {
-      deps.log(`移动后清理正文缓存失败：${describeError(error)}`)
-    })
+    const uidMap = movedUidMapOf(result)
+    const destinationState = await deps.store
+      .getFolder(accountId, destination)
+      .catch(() => null)
+    const destinationUidValidity =
+      movedUidValidityOf(result) ?? destinationState?.uidValidity ?? 0
+    const fallbackRefs: MailRef[] = []
+    for (const item of group) {
+      const newUid = uidMap?.get(item.ref.uid)
+      if (!uidMap || newUid === undefined) {
+        fallbackRefs.push(item.ref)
+        continue
+      }
+      const toRef: MailRef = {
+        accountId: item.ref.accountId,
+        folder: destination,
+        uid: newUid,
+      }
+      let migrated = false
+      try {
+        await deps.store.migrateMessage(
+          item.ref,
+          toRef,
+          destinationUidValidity,
+        )
+        migrated = true
+      } catch (error: unknown) {
+        deps.log(
+          `移动后迁移资源记录失败：UID ${item.ref.uid} ${describeError(error)}`,
+        )
+      }
+      if (!migrated) {
+        fallbackRefs.push(item.ref)
+        continue
+      }
+      await deps.bodyCache
+        .move(item.ref, toRef, destinationUidValidity)
+        .catch((error: unknown) => {
+          deps.log(
+            `移动后迁移正文缓存失败：UID ${item.ref.uid} ${describeError(error)}`,
+          )
+        })
+    }
+    if (!uidMap || uidMap.size === 0) {
+      deps.log(
+        `移动后未取得目标 UID 映射，按旧逻辑清理本地数据：${folder} → ${destination}`,
+      )
+    }
+    if (fallbackRefs.length > 0) {
+      await deps.store.removeMessages(fallbackRefs, 'expunge')
+      await deps.bodyCache.removeMany(fallbackRefs).catch((error: unknown) => {
+        deps.log(`移动后清理正文缓存失败：${describeError(error)}`)
+      })
+    }
     // 源与目标文件夹的服务器计数都会变化。
     await refreshFolderCounts(deps, connection, accountId, [
       folder,
@@ -1690,6 +2035,43 @@ async function moveTargets(
     moved += group.length
   }
   return moved
+}
+
+/** 解析 IMAP MOVE 返回的源 UID → 目标 UID 映射。 */
+function movedUidMapOf(result: unknown): Map<number, number> | null {
+  const candidate = result as { uidMap?: unknown } | null
+  if (!(candidate?.uidMap instanceof Map)) return null
+  const map = new Map<number, number>()
+  for (const [from, to] of candidate.uidMap) {
+    const fromUid = Number(from)
+    const toUid = Number(to)
+    if (
+      Number.isInteger(fromUid) &&
+      fromUid > 0 &&
+      Number.isInteger(toUid) &&
+      toUid > 0
+    ) {
+      map.set(fromUid, toUid)
+    }
+  }
+  return map
+}
+
+/** 解析 IMAP MOVE 返回的目标 UIDVALIDITY（imapflow 用 bigint）。 */
+function movedUidValidityOf(result: unknown): number | null {
+  const value = (result as { uidValidity?: unknown } | null)?.uidValidity
+  if (typeof value === 'bigint') {
+    const parsed = Number(value)
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+  }
+  if (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value > 0
+  ) {
+    return value
+  }
+  return null
 }
 
 async function deletePermanently(
@@ -1937,7 +2319,7 @@ const COMPOSE_FIELDS = new Set([
 
 /**
  * 助手入参 → 草稿输入：命令行只能传字符串，
- * 这里把逗号分隔地址和 body/html 换成标准字段；页面不走这条路。
+ * 这里把换行分隔地址和 body/html 换成标准字段；页面不走这条路。
  */
 function composeDraftOf(
   deps: EmailPageApiDeps,
@@ -1965,6 +2347,68 @@ function composeDraftOf(
   }
 }
 
+interface PendingReply {
+  id: string
+  ref: string
+  mode: ReplyRequestMode
+  bodyText?: string
+  bodyHtml?: string
+  createdAt: number
+}
+
+/** 清理过期回复请求，避免长时间后误弹回复窗口。 */
+function prunePendingReplies(pending: Map<string, PendingReply>): void {
+  const cutoff = Date.now() - REPLY_REQUEST_TTL_MS
+  for (const [id, item] of pending) {
+    if (item.createdAt <= cutoff) pending.delete(id)
+  }
+}
+
+/** drafts.reply 接受的字段；ref 由命令行解析器自动带上。 */
+const REPLY_FIELDS = new Set(['ref', 'mode', 'body', 'text', 'html'])
+
+/** 助手入参 → 回复请求内容：校验原邮件、发信账号和正文大小。 */
+async function replyRequestInputOf(
+  deps: EmailPageApiDeps,
+  raw: Record<string, unknown>,
+): Promise<Omit<PendingReply, 'id' | 'createdAt'>> {
+  // 与 drafts.compose 一样主动拒绝未知字段，避免拼错参数后静默打开空回复。
+  const unknown = Object.keys(raw).filter((key) => !REPLY_FIELDS.has(key))
+  if (unknown.length > 0) {
+    throw new Error(
+      `未知参数：${unknown.join('、')}；可用参数：mode、body、text、html`,
+    )
+  }
+  const ref = messageRefOf(raw['ref'])
+  if (!deps.engine.account(ref.accountId)) {
+    throw new Error('邮件账号不存在')
+  }
+  const row = await deps.store.getMessage(ref)
+  if (!row) throw new Error('邮件不存在或尚未同步')
+  if (
+    !deps.engine
+      .accountsList()
+      .some((account) => account.enabled && isSmtpEnabled(account))
+  ) {
+    throw new Error('请先在设置中添加并启用一个已开启 SMTP 发信的账号')
+  }
+  const modeValue =
+    raw['mode'] === undefined || raw['mode'] === null || raw['mode'] === ''
+      ? 'reply'
+      : raw['mode']
+  if (modeValue !== 'reply' && modeValue !== 'replyAll') {
+    throw new Error('回复模式只能是 reply 或 replyAll')
+  }
+  const bodyText = draftBodyOf(raw['body'] ?? raw['text'], '回复正文')
+  const bodyHtml = draftBodyOf(raw['html'], 'HTML 回复正文')
+  return {
+    ref: messageRef(row.accountId, row.folder, row.uid),
+    mode: modeValue,
+    ...(bodyText !== undefined ? { bodyText } : {}),
+    ...(bodyHtml !== undefined ? { bodyHtml } : {}),
+  }
+}
+
 /**
  * 助手通常把 `ls email://` 返回的 `email://<accountId>` 原样传回来；
  * 也接受裸账号 id 或邮箱地址。
@@ -1984,7 +2428,10 @@ function composeAccountOf(engine: MailEngine, value: unknown): string {
   throw new Error('邮件账号不存在')
 }
 
-/** 逗号 / 分号 / 换行分隔；支持 `称呼 <addr>`。 */
+/**
+ * 只按换行分隔地址，避免姓名里的逗号/分号被拆成两个地址；
+ * 命令行也接受字面量 `\n`，支持 `称呼 <addr>`。
+ */
 function composeAddressesOf(
   value: unknown,
   field: string,
@@ -1992,7 +2439,7 @@ function composeAddressesOf(
   if (value === undefined || value === null || value === '') return []
   if (typeof value !== 'string') throw new Error(`${field}格式不正确`)
   const items = value
-    .split(/[,;，；\n]/)
+    .split(/\r?\n|\\r\\n|\\n/)
     .map((item) => item.trim())
     .filter(Boolean)
   if (items.length > 100) throw new Error(`${field}最多 100 个`)
@@ -2069,8 +2516,8 @@ function draftSubjectOf(value: unknown): string {
 function draftBodyOf(value: unknown, field: string): string | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'string') throw new Error(`${field}格式不正确`)
-  if (Buffer.byteLength(value, 'utf8') > 5 * 1024 * 1024) {
-    throw new Error(`${field}超过 5 MB`)
+  if (Buffer.byteLength(value, 'utf8') > MAX_BODY_HTML_BYTES) {
+    throw new Error(`${field}超过 ${MAX_BODY_HTML_BYTES / 1024 / 1024} MB`)
   }
   return value
 }

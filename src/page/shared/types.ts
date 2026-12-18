@@ -130,6 +130,15 @@ export interface AttachmentMeta {
   contentId?: string
 }
 
+/** 助手发起的回复请求；正文由详情页填入回复浮窗。 */
+export interface ReplyRequestView {
+  id: string
+  ref: string
+  mode: 'reply' | 'replyAll'
+  bodyText?: string
+  bodyHtml?: string
+}
+
 export interface MailMessageMeta {
   ref: string
   accountId: string

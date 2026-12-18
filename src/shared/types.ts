@@ -93,6 +93,24 @@ export interface LoadedInlineImage {
   cached: boolean
 }
 
+/** 远程图片缓存读取结果；dataUrl 由缓存目录里的原始字节重建。 */
+export interface CachedRemoteImage {
+  url: string
+  contentType: string
+  /** 图片原始字节数。 */
+  size: number
+  dataUrl: string
+  fetchedAt: number
+}
+
+/** 写入远程图片缓存所需的最小字段；与安全下载器结果兼容。 */
+export interface RemoteImageCacheInput {
+  url: string
+  contentType: string
+  size: number
+  dataUrl: string
+}
+
 export type InlineImageSkipReason =
   /** 单张超过上限。 */
   | 'over_budget'
@@ -290,7 +308,8 @@ export type PollIntervalMinutes =
 
 /** 正文缓存文件 bodies/<uid>.json；schema 2 修正 cid 属性提取。 */
 export interface CachedBody {
-  schema: 2
+  /** 运行时 schema；磁盘 body.json 为 3（内嵌图拆到独立 .bin，read 时补回）。 */
+  schema: 3
   uidValidity: number
   text: string
   html?: string

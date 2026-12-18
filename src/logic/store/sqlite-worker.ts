@@ -6,8 +6,9 @@
 // 本文件必须保持自包含（只依赖 node 内置与 type-only 导入），
 // 这样测试可用 `node --experimental-strip-types` 直接加载 .ts 入口。
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync } from 'node:fs'
+import { join as joinPath, sep as pathSep } from 'node:path'
 import { parentPort } from 'node:worker_threads'
 import { DatabaseSync } from 'node:sqlite'
 import type {
@@ -25,8 +26,12 @@ import type {
   MailQuery,
   MailRef,
   MailSummary,
+  MessageResourceInput,
+  MessageResourceKind,
+  MessageResourceRow,
   MessageRow,
   Page,
+  ResourceCacheState,
   StoreStats,
 } from './store'
 import { clampLimit, snippetOf } from './store'
@@ -72,6 +77,11 @@ export type WorkerOp =
   | 'setAttachmentSaved'
   | 'listLargeAttachmentSaves'
   | 'setLargeAttachmentSaved'
+  | 'listResources'
+  | 'upsertResources'
+  | 'listResourcesBySavedPath'
+  | 'listResourcesByContentHash'
+  | 'migrateMessage'
   | 'stats'
   | 'contacts.list'
   | 'contacts.search'
@@ -99,7 +109,7 @@ export interface ApplyResult {
   resetRefs: MailRef[]
 }
 
-const SCHEMA_VERSION = 4
+const SCHEMA_VERSION = 5
 const MAX_BODY_TEXT_BYTES = 256 * 1024
 
 const DDL_V1 = `
@@ -173,36 +183,6 @@ CREATE TABLE IF NOT EXISTS messages (
   FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_list
-  ON messages(account_id, folder, date DESC, uid DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_message_id
-  ON messages(account_id, message_id);
-CREATE INDEX IF NOT EXISTS idx_messages_date
-  ON messages(account_id, date DESC);
-CREATE INDEX IF NOT EXISTS idx_messages_unread
-  ON messages(account_id, folder, unread) WHERE deleted_at IS NULL;
-
-CREATE TABLE IF NOT EXISTS attachments (
-  account_id   TEXT NOT NULL,
-  folder       TEXT NOT NULL,
-  uid          INTEGER NOT NULL,
-  part         TEXT NOT NULL,
-  filename     TEXT,
-  content_type TEXT,
-  size         INTEGER,
-  content_id   TEXT,
-  disposition  TEXT,
-  is_inline    INTEGER NOT NULL DEFAULT 0,
-  encoding     TEXT,
-  saved_path   TEXT,
-  saved_at     INTEGER,
-  PRIMARY KEY (account_id, folder, uid, part),
-  FOREIGN KEY (account_id, folder, uid)
-    REFERENCES messages(account_id, folder, uid) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_attachments_saved
-  ON attachments(account_id, saved_at DESC);
-
 CREATE TABLE IF NOT EXISTS contacts (
   id           TEXT PRIMARY KEY,
   account_id   TEXT,
@@ -215,7 +195,6 @@ CREATE TABLE IF NOT EXISTS contacts (
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(account_id, email);
 
 CREATE TABLE IF NOT EXISTS drafts (
   id               TEXT PRIMARY KEY,
@@ -233,9 +212,22 @@ CREATE TABLE IF NOT EXISTS drafts (
 );
 `
 
+// 索引单独执行：老库表可能存在但缺列（如 date），必须先 ensureSchemaColumns 补列。
+const DDL_V1_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_messages_list
+  ON messages(account_id, folder, date DESC, uid DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_message_id
+  ON messages(account_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_date
+  ON messages(account_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_unread
+  ON messages(account_id, folder, unread) WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(account_id, email);
+`
+
 // 普通 FTS5 表：分词在 JS 里做，不用 external content / trigger。
-// rowid 与 messages.rowid 一一对应；attachment_text 是附件文件名的聚合值，
-// 不从业务表冗余存储，重建时从 attachments 现算。
+// rowid 与 messages.rowid 一一对应；attachment_text 是普通附件文件名的聚合值，
+// 不从业务表冗余存储，重建时从 message_resources(kind='attachment') 现算。
 const DDL_V2 = `
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
   subject,
@@ -246,22 +238,49 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 `
 
-// v4：超大附件保存记录。条目没有 MIME part，用下载页 URL 的 item_id
-// 作为稳定身份；外键挂邮件行，硬删除时级联清理。
-const DDL_V4 = `
-CREATE TABLE IF NOT EXISTS large_attachment_saves (
-  account_id TEXT NOT NULL,
-  folder     TEXT NOT NULL,
-  uid        INTEGER NOT NULL,
-  item_id    TEXT NOT NULL,
-  filename   TEXT,
-  size       INTEGER,
-  saved_path TEXT NOT NULL,
-  saved_at   INTEGER NOT NULL,
-  PRIMARY KEY (account_id, folder, uid, item_id),
+// v5：四类资源（普通附件 / 内嵌图 / 远程图 / 超大附件）统一表。
+// resource_key 是稳定身份；part 只用于 IMAP FETCH 定位。
+const DDL_V5 = `
+CREATE TABLE IF NOT EXISTS message_resources (
+  account_id   TEXT NOT NULL,
+  folder       TEXT NOT NULL,
+  uid          INTEGER NOT NULL,
+  resource_key TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  part         TEXT,
+  filename     TEXT,
+  content_type TEXT,
+  size         INTEGER,
+  content_id   TEXT,
+  disposition  TEXT,
+  encoding     TEXT,
+  url          TEXT,
+  item_id      TEXT,
+  cache_path   TEXT,
+  cache_state  TEXT NOT NULL DEFAULT 'none',
+  uid_validity INTEGER,
+  fetched_at   INTEGER,
+  last_error   TEXT,
+  saved_path   TEXT,
+  saved_at     INTEGER,
+  content_sha256 TEXT,
+  created_at   INTEGER NOT NULL DEFAULT 0,
+  updated_at   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, folder, uid, resource_key),
   FOREIGN KEY (account_id, folder, uid)
     REFERENCES messages(account_id, folder, uid) ON DELETE CASCADE
 );
+`
+
+const DDL_V5_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_message_resources_kind
+  ON message_resources(account_id, folder, uid, kind);
+CREATE INDEX IF NOT EXISTS idx_message_resources_saved
+  ON message_resources(account_id, saved_at DESC);
+CREATE INDEX IF NOT EXISTS idx_message_resources_saved_path
+  ON message_resources(saved_path);
+CREATE INDEX IF NOT EXISTS idx_message_resources_content_sha256
+  ON message_resources(content_sha256);
 `
 
 class CorruptDatabaseError extends Error {
@@ -311,26 +330,36 @@ function openDatabase(dbPath: string): void {
       )
     }
     if (version < SCHEMA_VERSION) {
-      if (version > 0 && dbPath !== ':memory:' && existsSync(dbPath)) {
-        // 迁移前保留旧库；失败时原文件仍在。
+      const hasTables = Boolean(
+        opened
+          .prepare(
+            `SELECT 1 FROM sqlite_master
+              WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1`,
+          )
+          .get(),
+      )
+      if ((version > 0 || hasTables) && dbPath !== ':memory:' && existsSync(dbPath)) {
+        // 迁移前保留旧库（含 user_version=0 的老库）；失败时原文件仍在。
+        // 先 checkpoint，避免 WAL 中尚未落盘的数据没进入备份副本。
+        opened.exec('PRAGMA wal_checkpoint(TRUNCATE)')
         copyFileSync(dbPath, `${dbPath}.bak-${version}`)
       }
       opened.exec('BEGIN IMMEDIATE')
       try {
         opened.exec(DDL_V1)
-        // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，单独兜底。
-        ensureFolderColumns(opened)
-        if (version < 3) {
-          // FTS5 不支持 ALTER TABLE ADD COLUMN；v2 → v3 增加了发件人与
-          // 附件名列，必须先删旧表再按新结构全量回填。
-          opened.exec('DROP TABLE IF EXISTS messages_fts')
-          opened.exec(DDL_V2)
-          rebuildSearchIndex(opened)
-        } else {
-          // v3 → v4 只新增超大附件保存表，不重建全文索引。
-          opened.exec(DDL_V2)
-        }
-        opened.exec(DDL_V4)
+        opened.exec(DDL_V5)
+        // CREATE TABLE IF NOT EXISTS 不会给已存在的表补列，按实际结构兜底。
+        ensureSchemaColumns(opened)
+        opened.exec(DDL_V1_INDEXES)
+        opened.exec(DDL_V5_INDEXES)
+        migrateLegacyResourceTables(opened)
+        // 迁移完成后删除旧表，避免双表并存。
+        opened.exec('DROP TABLE IF EXISTS attachments')
+        opened.exec('DROP TABLE IF EXISTS large_attachment_saves')
+        // 附件文件名来源改为 message_resources，必须全量重建 FTS。
+        opened.exec('DROP TABLE IF EXISTS messages_fts')
+        opened.exec(DDL_V2)
+        rebuildSearchIndex(opened)
         opened.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
         opened.exec('COMMIT')
       } catch (error) {
@@ -342,12 +371,14 @@ function openDatabase(dbPath: string): void {
         throw error
       }
     } else {
-      // 结构已就绪时仍执行 IF NOT EXISTS，容忍手工删表。
+      // 结构已就绪时仍执行 IF NOT EXISTS，容忍手工删表与缺列。
       opened.exec(DDL_V1)
-      ensureFolderColumns(opened)
+      opened.exec(DDL_V5)
+      ensureSchemaColumns(opened)
+      opened.exec(DDL_V1_INDEXES)
+      opened.exec(DDL_V5_INDEXES)
       opened.exec(DDL_V2)
       ensureSearchIndex(opened)
-      opened.exec(DDL_V4)
     }
     db = opened
   } catch (error) {
@@ -360,12 +391,411 @@ function openDatabase(dbPath: string): void {
   }
 }
 
-/** 旧库的 folders 表没有 special_use 列；CREATE TABLE IF NOT EXISTS 不会补列。 */
-function ensureFolderColumns(conn: DatabaseSync): void {
-  const columns = conn.prepare('PRAGMA table_info(folders)').all()
-  if (!columns.some((row) => String(row['name']) === 'special_use')) {
-    conn.exec('ALTER TABLE folders ADD COLUMN special_use TEXT')
+/** 老版本可能缺少的非主键列；按 PRAGMA table_info 内省后幂等补齐。 */
+const SCHEMA_COLUMN_SPECS: Record<string, Array<[string, string]>> = {
+  accounts: [
+    ['label', "TEXT NOT NULL DEFAULT ''"],
+    ['email', "TEXT NOT NULL DEFAULT ''"],
+    ['display_name', 'TEXT'],
+    ['imap_host', "TEXT NOT NULL DEFAULT ''"],
+    ['imap_port', 'INTEGER NOT NULL DEFAULT 0'],
+    ['imap_tls', 'INTEGER NOT NULL DEFAULT 0'],
+    ['smtp_host', "TEXT NOT NULL DEFAULT ''"],
+    ['smtp_port', 'INTEGER NOT NULL DEFAULT 0'],
+    ['smtp_tls', 'INTEGER NOT NULL DEFAULT 1'],
+    ['save_copy', 'INTEGER NOT NULL DEFAULT 1'],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
+    ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+  folders: [
+    ['delimiter', 'TEXT'],
+    ['special_use', 'TEXT'],
+    ['uid_validity', 'INTEGER NOT NULL DEFAULT 0'],
+    ['uid_next', 'INTEGER NOT NULL DEFAULT 0'],
+    ['highest_modseq', 'INTEGER'],
+    ['last_sync_at', 'INTEGER'],
+    ['total_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['unread_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+  messages: [
+    ['message_id', 'TEXT'],
+    ['in_reply_to', 'TEXT'],
+    ['references_json', 'TEXT'],
+    ['subject', 'TEXT'],
+    ['from_name', 'TEXT'],
+    ['from_addr', 'TEXT'],
+    ['from_text', 'TEXT'],
+    ['to_text', 'TEXT'],
+    ['cc_text', 'TEXT'],
+    ['bcc_text', 'TEXT'],
+    ['to_json', 'TEXT'],
+    ['cc_json', 'TEXT'],
+    ['bcc_json', 'TEXT'],
+    ['reply_to', 'TEXT'],
+    ['date', 'INTEGER'],
+    ['internal_date', 'INTEGER'],
+    ['flags', "TEXT NOT NULL DEFAULT '[]'"],
+    ['unread', 'INTEGER NOT NULL DEFAULT 1'],
+    ['size', 'INTEGER'],
+    ['snippet', 'TEXT'],
+    ['body_text', 'TEXT'],
+    ['body_parts_json', 'TEXT'],
+    ['single_part', 'INTEGER NOT NULL DEFAULT 0'],
+    ['body_cached', 'INTEGER NOT NULL DEFAULT 0'],
+    ['body_bytes', 'INTEGER NOT NULL DEFAULT 0'],
+    ['has_attachments', 'INTEGER NOT NULL DEFAULT 0'],
+    ['attachment_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['content_hash', 'TEXT'],
+    ['modseq', 'INTEGER'],
+    ['deleted_at', 'INTEGER'],
+    ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+  contacts: [
+    ['account_id', 'TEXT'],
+    ['name', 'TEXT'],
+    ['email', "TEXT NOT NULL DEFAULT ''"],
+    ['org', 'TEXT'],
+    ['note', 'TEXT'],
+    ['last_used_at', 'INTEGER'],
+    ['use_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
+    ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+  drafts: [
+    ['account_id', "TEXT NOT NULL DEFAULT ''"],
+    ['in_reply_to', 'TEXT'],
+    ['references_json', 'TEXT'],
+    ['to_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['cc_json', 'TEXT'],
+    ['bcc_json', 'TEXT'],
+    ['subject', 'TEXT'],
+    ['body_text', 'TEXT'],
+    ['body_html', 'TEXT'],
+    ['attachments_json', 'TEXT'],
+    ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+  message_resources: [
+    ['kind', "TEXT NOT NULL DEFAULT 'attachment'"],
+    ['part', 'TEXT'],
+    ['filename', 'TEXT'],
+    ['content_type', 'TEXT'],
+    ['size', 'INTEGER'],
+    ['content_id', 'TEXT'],
+    ['disposition', 'TEXT'],
+    ['encoding', 'TEXT'],
+    ['url', 'TEXT'],
+    ['item_id', 'TEXT'],
+    ['cache_path', 'TEXT'],
+    ['cache_state', "TEXT NOT NULL DEFAULT 'none'"],
+    ['uid_validity', 'INTEGER'],
+    ['fetched_at', 'INTEGER'],
+    ['last_error', 'TEXT'],
+    ['saved_path', 'TEXT'],
+    ['saved_at', 'INTEGER'],
+    ['content_sha256', 'TEXT'],
+    ['created_at', 'INTEGER NOT NULL DEFAULT 0'],
+    ['updated_at', 'INTEGER NOT NULL DEFAULT 0'],
+  ],
+}
+
+function ensureSchemaColumns(conn: DatabaseSync): void {
+  for (const [table, specs] of Object.entries(SCHEMA_COLUMN_SPECS)) {
+    const columns = conn.prepare(`PRAGMA table_info(${table})`).all()
+    if (columns.length === 0) continue
+    const existing = new Set(columns.map((row) => String(row['name'])))
+    for (const [name, definition] of specs) {
+      if (existing.has(name)) continue
+      conn.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
+    }
   }
+}
+
+// ─── 资源键（与 src/logic/resource-keys.ts 保持同算法） ─────────────
+
+const RESOURCE_KINDS = new Set<MessageResourceKind>([
+  'attachment',
+  'inline',
+  'remote',
+  'large',
+])
+
+function normalizeResourceContentIdKey(value: string | undefined): string {
+  const trimmed = (value ?? '').trim()
+  if (!trimmed) return ''
+  let decoded = trimmed
+  try {
+    decoded = decodeURIComponent(trimmed)
+  } catch {
+    decoded = trimmed
+  }
+  return decoded.trim().replace(/^<|>$/g, '').trim().toLowerCase()
+}
+
+function normalizeResourceContentType(value: string | undefined): string {
+  return (value ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+}
+
+function normalizeResourceDisposition(value: string | undefined): string {
+  const normalized = (value ?? '').trim().toLowerCase()
+  return normalized || 'attachment'
+}
+
+function attachmentHashOf(attachment: AttachmentMeta): string {
+  const payload = `${normalizeResourceDisposition(
+    attachment.disposition,
+  )}\u0000${normalizeResourceContentType(
+    attachment.contentType,
+  )}\u0000${Math.trunc(attachment.size || 0)}`
+  return createHash('sha256').update(payload).digest('hex')
+}
+
+function attachmentBaseResourceKey(attachment: AttachmentMeta): string {
+  const cid = normalizeResourceContentIdKey(attachment.contentId)
+  if (attachment.isInline) {
+    return cid
+      ? `inline:${cid}`
+      : `inline:sha256:${attachmentHashOf(attachment)}`
+  }
+  return cid
+    ? `attachment:cid:${cid}`
+    : `attachment:sha256:${attachmentHashOf(attachment)}`
+}
+
+function attachmentResourceKeys(attachments: AttachmentMeta[]): string[] {
+  const used = new Map<string, number>()
+  return attachments.map((attachment) => {
+    const base = attachmentBaseResourceKey(attachment)
+    const count = (used.get(base) ?? 0) + 1
+    used.set(base, count)
+    return count === 1 ? base : `${base}#${count}`
+  })
+}
+
+function hasTable(conn: DatabaseSync, table: string): boolean {
+  return Boolean(
+    conn
+      .prepare(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1`,
+      )
+      .get(table),
+  )
+}
+
+function tableColumns(conn: DatabaseSync, table: string): Set<string> {
+  const rows = conn.prepare(`PRAGMA table_info(${table})`).all()
+  return new Set(rows.map((row) => String(row['name'])))
+}
+
+function legacySelectList(
+  columns: Set<string>,
+  expected: string[],
+): string {
+  return expected
+    .map((name) => (columns.has(name) ? `t.${name}` : `NULL AS ${name}`))
+    .join(', ')
+}
+
+/** 幂等迁移旧 attachments / large_attachment_saves 到 message_resources。 */
+function migrateLegacyResourceTables(conn: DatabaseSync): void {
+  if (hasTable(conn, 'attachments')) {
+    const columns = tableColumns(conn, 'attachments')
+    if (
+      columns.has('account_id') &&
+      columns.has('folder') &&
+      columns.has('uid')
+    ) {
+      const expected = [
+        'account_id',
+        'folder',
+        'uid',
+        'part',
+        'filename',
+        'content_type',
+        'size',
+        'content_id',
+        'disposition',
+        'is_inline',
+        'encoding',
+        'saved_path',
+        'saved_at',
+      ]
+      const rows = conn
+        .prepare(
+          `SELECT ${legacySelectList(columns, expected)}
+             FROM attachments t
+            WHERE EXISTS (
+              SELECT 1 FROM messages m
+               WHERE m.account_id = t.account_id
+                 AND m.folder = t.folder
+                 AND m.uid = t.uid
+            )
+            ORDER BY t.rowid`,
+        )
+        .all() as Record<string, unknown>[]
+      const groups = new Map<
+        string,
+        { ref: MailRef; rows: Record<string, unknown>[] }
+      >()
+      for (const row of rows) {
+        const ref: MailRef = {
+          accountId: str(row['account_id']),
+          folder: str(row['folder']),
+          uid: num(row['uid']),
+        }
+        const key = `${ref.accountId}\u0000${ref.folder}\u0000${ref.uid}`
+        const group = groups.get(key) ?? { ref, rows: [] }
+        group.rows.push(row)
+        groups.set(key, group)
+      }
+      for (const group of groups.values()) {
+        const attachments = group.rows.map((row) => {
+          const encoding = optionalStr(row['encoding'])
+          const contentId = optionalStr(row['content_id'])
+          const isInline =
+            num(row['is_inline']) === 1 ||
+            str(row['disposition']) === 'inline'
+          return {
+            part: str(row['part']),
+            filename: str(row['filename']),
+            contentType: str(row['content_type']),
+            size: num(row['size']),
+            ...(encoding !== undefined ? { encoding } : {}),
+            disposition: isInline ? ('inline' as const) : ('attachment' as const),
+            ...(contentId !== undefined ? { contentId } : {}),
+            isInline,
+          } satisfies AttachmentMeta
+        })
+        const keys = attachmentResourceKeys(attachments)
+        for (let index = 0; index < attachments.length; index += 1) {
+          const attachment = attachments[index]
+          const resourceKey = keys[index]
+          if (!attachment || !resourceKey) continue
+          const oldRow = group.rows[index]
+          if (!oldRow) continue
+          const oldSavedPath = optionalStr(oldRow['saved_path'])
+          const oldSavedAt = optionalNum(oldRow['saved_at'])
+          const existingSaved = conn
+            .prepare(
+              `SELECT saved_path, saved_at FROM message_resources
+                WHERE account_id = ? AND folder = ? AND uid = ?
+                  AND resource_key = ?`,
+            )
+            .get(
+              group.ref.accountId,
+              group.ref.folder,
+              group.ref.uid,
+              resourceKey,
+            ) as Record<string, unknown> | undefined
+          const savedPath =
+            optionalStr(existingSaved?.['saved_path']) ?? oldSavedPath
+          const savedAt =
+            optionalNum(existingSaved?.['saved_at']) ?? oldSavedAt
+          upsertResourceRow(conn, group.ref, {
+            resourceKey,
+            kind: attachment.isInline ? 'inline' : 'attachment',
+            part: attachment.part,
+            filename: attachment.filename || null,
+            contentType: attachment.contentType || null,
+            size: attachment.size,
+            contentId: attachment.contentId ?? null,
+            disposition: attachment.disposition,
+            encoding: attachment.encoding ?? null,
+            ...(savedPath !== undefined ? { savedPath } : {}),
+            ...(savedPath !== undefined && savedAt !== undefined
+              ? { savedAt }
+              : {}),
+          })
+        }
+      }
+    }
+  }
+
+  if (hasTable(conn, 'large_attachment_saves')) {
+    const columns = tableColumns(conn, 'large_attachment_saves')
+    if (
+      columns.has('account_id') &&
+      columns.has('folder') &&
+      columns.has('uid') &&
+      columns.has('item_id')
+    ) {
+      const expected = [
+        'account_id',
+        'folder',
+        'uid',
+        'item_id',
+        'filename',
+        'size',
+        'saved_path',
+        'saved_at',
+      ]
+      const rows = conn
+        .prepare(
+          `SELECT ${legacySelectList(columns, expected)}
+             FROM large_attachment_saves t
+            WHERE EXISTS (
+              SELECT 1 FROM messages m
+               WHERE m.account_id = t.account_id
+                 AND m.folder = t.folder
+                 AND m.uid = t.uid
+            )
+            ORDER BY t.rowid`,
+        )
+        .all() as Record<string, unknown>[]
+      for (const row of rows) {
+        const itemId = str(row['item_id'])
+        if (!itemId) continue
+        const ref: MailRef = {
+          accountId: str(row['account_id']),
+          folder: str(row['folder']),
+          uid: num(row['uid']),
+        }
+        const resourceKey = `large:${itemId}`
+        const existing = conn
+          .prepare(
+            `SELECT saved_path, saved_at FROM message_resources
+              WHERE account_id = ? AND folder = ? AND uid = ?
+                AND resource_key = ?`,
+          )
+          .get(ref.accountId, ref.folder, ref.uid, resourceKey) as
+          | Record<string, unknown>
+          | undefined
+        const savedPath =
+          optionalStr(existing?.['saved_path']) ??
+          optionalStr(row['saved_path'])
+        const savedAt =
+          optionalNum(existing?.['saved_at']) ??
+          optionalNum(row['saved_at']) ??
+          Date.now()
+        upsertResourceRow(conn, ref, {
+          resourceKey,
+          kind: 'large',
+          itemId,
+          filename: optionalStr(row['filename']) ?? null,
+          size: optionalNum(row['size']) ?? 0,
+          ...(savedPath !== undefined ? { savedPath, savedAt } : {}),
+        })
+      }
+    }
+  }
+
+  // 附件计数以迁移后的资源表为准（也修复老库缺列时的默认 0）。
+  conn.exec(`
+    UPDATE messages SET
+      attachment_count = (
+        SELECT COUNT(*) FROM message_resources r
+         WHERE r.account_id = messages.account_id
+           AND r.folder = messages.folder
+           AND r.uid = messages.uid
+           AND r.kind = 'attachment'
+      ),
+      has_attachments = CASE WHEN EXISTS (
+        SELECT 1 FROM message_resources r
+         WHERE r.account_id = messages.account_id
+           AND r.folder = messages.folder
+           AND r.uid = messages.uid
+           AND r.kind = 'attachment'
+      ) THEN 1 ELSE 0 END
+  `)
 }
 
 /** 重建全文索引；迁移与自愈都显式接收连接，不依赖尚未赋值的全局 db。 */
@@ -379,13 +809,14 @@ function rebuildSearchIndex(conn: DatabaseSync): void {
   const rows = conn
     .prepare(
       `SELECT m.rowid, m.subject, m.body_text, m.from_text,
-              (SELECT group_concat(a.filename, ' ')
-                 FROM attachments a
-                WHERE a.account_id = m.account_id
-                  AND a.folder = m.folder
-                  AND a.uid = m.uid
-                  AND a.filename IS NOT NULL
-                  AND a.filename <> '') AS attachment_text
+              (SELECT group_concat(r.filename, ' ')
+                 FROM message_resources r
+                WHERE r.account_id = m.account_id
+                  AND r.folder = m.folder
+                  AND r.uid = m.uid
+                  AND r.kind = 'attachment'
+                  AND r.filename IS NOT NULL
+                  AND r.filename <> '') AS attachment_text
          FROM messages m
         ORDER BY m.rowid`,
     )
@@ -601,7 +1032,12 @@ function dispatch(message: WorkerRequest): unknown {
       return listAttachments(message.payload as MailRef)
     case 'setAttachmentSaved':
       return setAttachmentSaved(
-        message.payload as { ref: MailRef; part: string; savedPath: string },
+        message.payload as {
+          ref: MailRef
+          part: string
+          savedPath: string
+          contentSha256?: string
+        },
       )
     case 'listLargeAttachmentSaves':
       return listLargeAttachmentSaves(message.payload as MailRef)
@@ -613,6 +1049,37 @@ function dispatch(message: WorkerRequest): unknown {
           filename: string
           size: number
           savedPath: string
+          contentSha256?: string
+        },
+      )
+    case 'listResources':
+      return listResources(
+        message.payload as {
+          ref: MailRef
+          kind?: MessageResourceKind
+        },
+      )
+    case 'upsertResources':
+      return upsertResources(
+        message.payload as {
+          ref: MailRef
+          items: MessageResourceInput[]
+        },
+      )
+    case 'listResourcesBySavedPath':
+      return listResourcesBySavedPath(
+        message.payload as { savedPath: string },
+      )
+    case 'listResourcesByContentHash':
+      return listResourcesByContentHash(
+        message.payload as { contentSha256: string },
+      )
+    case 'migrateMessage':
+      return migrateMessage(
+        message.payload as {
+          fromRef: MailRef
+          toRef: MailRef
+          uidValidity: number
         },
       )
     case 'stats':
@@ -801,10 +1268,6 @@ function applyFolderSync(batch: FolderSyncBatch): ApplyResult {
   transaction(() => {
     upsertFolderRows(batch)
     const existing = existingMessages(batch.accountId, batch.folder)
-    const savedAttachments = existingAttachmentPaths(
-      batch.accountId,
-      batch.folder,
-    )
     for (const message of batch.messages) {
       const previous = existing.get(message.uid)
       const unchanged = previous?.contentHash === message.contentHash
@@ -829,7 +1292,6 @@ function applyFolderSync(batch: FolderSyncBatch): ApplyResult {
           bodyBytes,
           bodyText,
           snippet,
-          savedAttachments: savedAttachments.get(message.uid),
         },
       )
     }
@@ -874,7 +1336,6 @@ function upsertMessages(rows: MessageRow[]): ApplyResult {
     for (const [key, group] of byFolder) {
       const [accountId, folder] = key.split('\u0000') as [string, string]
       const existing = existingMessages(accountId, folder)
-      const savedAttachments = existingAttachmentPaths(accountId, folder)
       for (const row of group) {
         const previous = existing.get(row.uid)
         const unchanged = previous?.contentHash === row.contentHash
@@ -890,7 +1351,6 @@ function upsertMessages(rows: MessageRow[]): ApplyResult {
           bodyBytes: unchanged ? previous.bodyBytes : 0,
           bodyText: unchanged ? previous.bodyText : undefined,
           snippet: unchanged ? previous.snippet : undefined,
-          savedAttachments: savedAttachments.get(row.uid),
         })
       }
       touched.add(key)
@@ -963,46 +1423,11 @@ function existingMessages(
   return map
 }
 
-interface SavedAttachment {
-  part: string
-  savedPath?: string
-  savedAt?: number
-}
-
-function existingAttachmentPaths(
-  accountId: string,
-  folder: string,
-): Map<number, Map<string, SavedAttachment>> {
-  const rows = database()
-    .prepare(
-      `SELECT uid, part, saved_path, saved_at FROM attachments
-       WHERE account_id = ? AND folder = ?`,
-    )
-    .all(accountId, folder)
-  const map = new Map<number, Map<string, SavedAttachment>>()
-  for (const row of rows) {
-    const uid = num(row['uid'])
-    const byPart = map.get(uid) ?? new Map<string, SavedAttachment>()
-    byPart.set(str(row['part']), {
-      part: str(row['part']),
-      ...(optionalStr(row['saved_path']) !== undefined
-        ? { savedPath: optionalStr(row['saved_path']) }
-        : {}),
-      ...(optionalNum(row['saved_at']) !== undefined
-        ? { savedAt: optionalNum(row['saved_at']) }
-        : {}),
-    })
-    map.set(uid, byPart)
-  }
-  return map
-}
-
 interface WriteOptions {
   bodyCached: boolean
   bodyBytes: number
   bodyText?: string
   snippet?: string
-  savedAttachments?: Map<string, SavedAttachment>
 }
 
 function writeMessageRow(
@@ -1105,34 +1530,26 @@ function writeMessageRow(
       row.updatedAt || Date.now(),
     ) as Record<string, unknown> | undefined
 
-  conn
-    .prepare(
-      `DELETE FROM attachments WHERE account_id = ? AND folder = ? AND uid = ?`,
-    )
-    .run(row.accountId, row.folder, row.uid)
-  const insert = conn.prepare(
-    `INSERT INTO attachments (
-      account_id, folder, uid, part, filename, content_type, size,
-      content_id, disposition, is_inline, encoding, saved_path, saved_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-  for (const attachment of row.attachments ?? []) {
-    const saved = options.savedAttachments?.get(attachment.part)
-    insert.run(
-      row.accountId,
-      row.folder,
-      row.uid,
-      attachment.part,
-      attachment.filename || null,
-      attachment.contentType || null,
-      attachment.size,
-      attachment.contentId ?? null,
-      attachment.disposition,
-      attachment.isInline ? 1 : 0,
-      attachment.encoding ?? null,
-      saved?.savedPath ?? null,
-      saved?.savedAt ?? null,
-    )
+  const ref: MailRef = {
+    accountId: row.accountId,
+    folder: row.folder,
+    uid: row.uid,
+  }
+  replaceAttachmentResources(conn, ref, row.attachments ?? [], {
+    preserveCache: options.bodyCached,
+  })
+  if (!options.bodyCached) {
+    // 结构变化/新邮件时旧缓存文件会被清理，远程图缓存状态也一并重置；
+    // 超大附件保存记录与正文无关，保持保留。
+    conn
+      .prepare(
+        `UPDATE message_resources
+            SET cache_path = NULL, cache_state = 'none', uid_validity = NULL,
+                fetched_at = NULL, last_error = NULL, updated_at = ?
+          WHERE account_id = ? AND folder = ? AND uid = ?
+            AND kind = 'remote'`,
+      )
+      .run(Date.now(), row.accountId, row.folder, row.uid)
   }
 
   // 必须用 UPSERT 后的最终值建索引：body_text 走 COALESCE，同步层在
@@ -1152,8 +1569,9 @@ function reindexMessageRow(
   const attachments = conn
     .prepare(
       `SELECT group_concat(filename, ' ') AS text
-         FROM attachments
+         FROM message_resources
         WHERE account_id = ? AND folder = ? AND uid = ?
+          AND kind = 'attachment'
           AND filename IS NOT NULL AND filename <> ''`,
     )
     .get(
@@ -1477,11 +1895,482 @@ function messageRowOf(
   }
 }
 
+function resourceCacheStateOf(value: unknown): ResourceCacheState {
+  return value === 'cached' || value === 'failed' ? value : 'none'
+}
+
+function messageExists(conn: DatabaseSync, ref: MailRef): boolean {
+  return Boolean(
+    conn
+      .prepare(
+        `SELECT 1 FROM messages
+          WHERE account_id = ? AND folder = ? AND uid = ? LIMIT 1`,
+      )
+      .get(ref.accountId, ref.folder, ref.uid),
+  )
+}
+
+const RESOURCE_INPUT_COLUMNS: ReadonlyArray<
+  readonly [keyof MessageResourceInput, string]
+> = [
+  ['part', 'part'],
+  ['filename', 'filename'],
+  ['contentType', 'content_type'],
+  ['size', 'size'],
+  ['contentId', 'content_id'],
+  ['disposition', 'disposition'],
+  ['encoding', 'encoding'],
+  ['url', 'url'],
+  ['itemId', 'item_id'],
+  ['cachePath', 'cache_path'],
+  ['cacheState', 'cache_state'],
+  ['uidValidity', 'uid_validity'],
+  ['fetchedAt', 'fetched_at'],
+  ['lastError', 'last_error'],
+  ['savedPath', 'saved_path'],
+  ['savedAt', 'saved_at'],
+  ['contentSha256', 'content_sha256'],
+]
+
+/** 局部 upsert：未提供的字段保持原值，null 显式清空。 */
+function upsertResourceRow(
+  conn: DatabaseSync,
+  ref: MailRef,
+  input: MessageResourceInput,
+): void {
+  if (
+    !input ||
+    typeof input.resourceKey !== 'string' ||
+    !input.resourceKey ||
+    !RESOURCE_KINDS.has(input.kind)
+  ) {
+    return
+  }
+  if (!messageExists(conn, ref)) return
+  const now = Date.now()
+  const normalized: MessageResourceInput = { ...input }
+  if (normalized.savedPath !== undefined && normalized.savedAt === undefined) {
+    normalized.savedAt = normalized.savedPath === null ? null : now
+  }
+  const columns = [
+    'account_id',
+    'folder',
+    'uid',
+    'resource_key',
+    'kind',
+    'created_at',
+    'updated_at',
+  ]
+  const values: Array<string | number | null> = [
+    ref.accountId,
+    ref.folder,
+    ref.uid,
+    normalized.resourceKey,
+    normalized.kind,
+    now,
+    now,
+  ]
+  const updates = ['kind = excluded.kind', 'updated_at = excluded.updated_at']
+  for (const [field, column] of RESOURCE_INPUT_COLUMNS) {
+    const raw = normalized[field]
+    if (raw === undefined) continue
+    const value = field === 'cacheState' ? resourceCacheStateOf(raw) : raw
+    columns.push(column)
+    values.push(value as string | number | null)
+    updates.push(`${column} = excluded.${column}`)
+  }
+  conn
+    .prepare(
+      `INSERT INTO message_resources (${columns.join(', ')})
+       VALUES (${columns.map(() => '?').join(', ')})
+       ON CONFLICT(account_id, folder, uid, resource_key) DO UPDATE SET
+         ${updates.join(', ')}`,
+    )
+    .run(...values)
+}
+
+/** 重建该邮件的附件/内嵌图元数据，按 resource_key 保留保存/缓存瞬态字段。 */
+function replaceAttachmentResources(
+  conn: DatabaseSync,
+  ref: MailRef,
+  items: Array<AttachmentMeta | AttachmentRow>,
+  options: { preserveCache: boolean },
+): void {
+  const oldRows = conn
+    .prepare(
+      `SELECT * FROM message_resources
+        WHERE account_id = ? AND folder = ? AND uid = ?
+          AND kind IN ('attachment', 'inline')`,
+    )
+    .all(ref.accountId, ref.folder, ref.uid)
+  const oldByKey = new Map<string, Record<string, unknown>>()
+  for (const row of oldRows) {
+    oldByKey.set(str(row['resource_key']), row)
+  }
+  const keys = attachmentResourceKeys(items as AttachmentMeta[])
+  conn
+    .prepare(
+      `DELETE FROM message_resources
+        WHERE account_id = ? AND folder = ? AND uid = ?
+          AND kind IN ('attachment', 'inline')`,
+    )
+    .run(ref.accountId, ref.folder, ref.uid)
+  for (let index = 0; index < items.length; index += 1) {
+    const attachment = items[index]
+    const resourceKey = keys[index]
+    if (!attachment || !resourceKey) continue
+    const old = oldByKey.get(resourceKey)
+    const explicit = attachment as AttachmentRow
+    const input: MessageResourceInput = {
+      resourceKey,
+      kind: attachment.isInline ? 'inline' : 'attachment',
+      part: attachment.part,
+      filename: attachment.filename || null,
+      contentType: attachment.contentType || null,
+      size: attachment.size,
+      contentId: attachment.contentId ?? null,
+      disposition: attachment.disposition,
+      encoding: attachment.encoding ?? null,
+    }
+    const savedPath =
+      explicit.savedPath !== undefined
+        ? explicit.savedPath
+        : optionalStr(old?.['saved_path'])
+    if (savedPath !== undefined) {
+      const savedAt =
+        explicit.savedPath !== undefined && explicit.savedAt !== undefined
+          ? explicit.savedAt
+          : (optionalNum(old?.['saved_at']) ?? Date.now())
+      input.savedPath = savedPath
+      input.savedAt = savedAt
+    }
+    const oldContentSha256 = optionalStr(old?.['content_sha256'])
+    if (oldContentSha256 !== undefined) {
+      input.contentSha256 = oldContentSha256
+    }
+    if (options.preserveCache && old) {
+      input.cachePath = optionalStr(old['cache_path']) ?? null
+      input.cacheState = resourceCacheStateOf(old['cache_state'])
+      input.uidValidity = optionalNum(old['uid_validity']) ?? null
+      input.fetchedAt = optionalNum(old['fetched_at']) ?? null
+      input.lastError = optionalStr(old['last_error']) ?? null
+    }
+    upsertResourceRow(conn, ref, input)
+  }
+}
+
+function resourceRowOf(row: Record<string, unknown>): MessageResourceRow {
+  return {
+    accountId: str(row['account_id']),
+    folder: str(row['folder']),
+    uid: num(row['uid']),
+    resourceKey: str(row['resource_key']),
+    kind: str(row['kind']) as MessageResourceKind,
+    ...(optionalStr(row['part']) !== undefined
+      ? { part: optionalStr(row['part']) }
+      : {}),
+    ...(optionalStr(row['filename']) !== undefined
+      ? { filename: optionalStr(row['filename']) }
+      : {}),
+    ...(optionalStr(row['content_type']) !== undefined
+      ? { contentType: optionalStr(row['content_type']) }
+      : {}),
+    ...(optionalNum(row['size']) !== undefined
+      ? { size: optionalNum(row['size']) }
+      : {}),
+    ...(optionalStr(row['content_id']) !== undefined
+      ? { contentId: optionalStr(row['content_id']) }
+      : {}),
+    ...(optionalStr(row['disposition']) !== undefined
+      ? { disposition: optionalStr(row['disposition']) }
+      : {}),
+    ...(optionalStr(row['encoding']) !== undefined
+      ? { encoding: optionalStr(row['encoding']) }
+      : {}),
+    ...(optionalStr(row['url']) !== undefined
+      ? { url: optionalStr(row['url']) }
+      : {}),
+    ...(optionalStr(row['item_id']) !== undefined
+      ? { itemId: optionalStr(row['item_id']) }
+      : {}),
+    ...(optionalStr(row['cache_path']) !== undefined
+      ? { cachePath: optionalStr(row['cache_path']) }
+      : {}),
+    cacheState: resourceCacheStateOf(row['cache_state']),
+    ...(optionalNum(row['uid_validity']) !== undefined
+      ? { uidValidity: optionalNum(row['uid_validity']) }
+      : {}),
+    ...(optionalNum(row['fetched_at']) !== undefined
+      ? { fetchedAt: optionalNum(row['fetched_at']) }
+      : {}),
+    ...(optionalStr(row['last_error']) !== undefined
+      ? { lastError: optionalStr(row['last_error']) }
+      : {}),
+    ...(optionalStr(row['saved_path']) !== undefined
+      ? { savedPath: optionalStr(row['saved_path']) }
+      : {}),
+    ...(optionalNum(row['saved_at']) !== undefined
+      ? { savedAt: optionalNum(row['saved_at']) }
+      : {}),
+    ...(optionalStr(row['content_sha256']) !== undefined
+      ? { contentSha256: optionalStr(row['content_sha256']) }
+      : {}),
+    createdAt: num(row['created_at']),
+    updatedAt: num(row['updated_at']),
+  }
+}
+
+function listResources(input: {
+  ref: MailRef
+  kind?: MessageResourceKind
+}): MessageResourceRow[] {
+  const { ref, kind } = input
+  const rows = kind
+    ? database()
+        .prepare(
+          `SELECT * FROM message_resources
+            WHERE account_id = ? AND folder = ? AND uid = ? AND kind = ?
+            ORDER BY resource_key ASC`,
+        )
+        .all(ref.accountId, ref.folder, ref.uid, kind)
+    : database()
+        .prepare(
+          `SELECT * FROM message_resources
+            WHERE account_id = ? AND folder = ? AND uid = ?
+            ORDER BY kind ASC, resource_key ASC`,
+        )
+        .all(ref.accountId, ref.folder, ref.uid)
+  return rows.map(resourceRowOf)
+}
+
+function upsertResources(input: {
+  ref: MailRef
+  items: MessageResourceInput[]
+}): null {
+  const conn = database()
+  transaction(() => {
+    for (const item of input.items) {
+      upsertResourceRow(conn, input.ref, item)
+    }
+  })
+  return null
+}
+
+function listResourcesBySavedPath(input: {
+  savedPath: string
+}): MessageResourceRow[] {
+  return database()
+    .prepare(
+      `SELECT * FROM message_resources
+        WHERE saved_path = ?
+        ORDER BY saved_at DESC, updated_at DESC`,
+    )
+    .all(input.savedPath)
+    .map(resourceRowOf)
+}
+
+function listResourcesByContentHash(input: {
+  contentSha256: string
+}): MessageResourceRow[] {
+  return database()
+    .prepare(
+      `SELECT * FROM message_resources
+        WHERE content_sha256 = ?
+        ORDER BY saved_at DESC, updated_at DESC`,
+    )
+    .all(input.contentSha256)
+    .map(resourceRowOf)
+}
+
+// ─── 资源键/缓存路径（与 body-cache.ts 保持同算法） ─────────────────
+
+function workerSafeSegment(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 120 &&
+    value !== '.' &&
+    value !== '..' &&
+    !/[\\/]/.test(value) &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  )
+}
+
+function workerFolderDirName(folder: string): string {
+  const encoded = encodeURIComponent(folder)
+  if (workerSafeSegment(encoded)) return encoded
+  return `h-${createHash('sha256').update(folder).digest('hex')}`
+}
+
+function workerAccountDirName(accountId: string): string {
+  return workerSafeSegment(accountId)
+    ? accountId
+    : `h-${createHash('sha256').update(accountId).digest('hex')}`
+}
+
+function cacheBodyPrefix(ref: MailRef): string {
+  return joinPath(
+    'cache',
+    workerAccountDirName(ref.accountId),
+    'folders',
+    workerFolderDirName(ref.folder),
+    'bodies',
+    String(ref.uid),
+  )
+}
+
+function migratedCachePath(
+  cachePath: string | undefined,
+  fromRef: MailRef,
+  toRef: MailRef,
+): string | null {
+  if (cachePath === undefined) return null
+  const oldPrefix = cacheBodyPrefix(fromRef)
+  const newPrefix = cacheBodyPrefix(toRef)
+  if (cachePath === oldPrefix) return newPrefix
+  if (cachePath.startsWith(`${oldPrefix}${pathSep}`)) {
+    return `${newPrefix}${cachePath.slice(oldPrefix.length)}`
+  }
+  return cachePath
+}
+
+/** 邮件移动到新位置：保留资源保存记录/内容哈希，只迁移归属与缓存元数据。 */
+function migrateMessage(input: {
+  fromRef: MailRef
+  toRef: MailRef
+  uidValidity: number
+}): null {
+  const conn = database()
+  const fromRef = input.fromRef
+  const toRef = input.toRef
+  if (
+    fromRef.accountId !== toRef.accountId ||
+    (fromRef.folder === toRef.folder && fromRef.uid === toRef.uid)
+  ) {
+    return null
+  }
+  transaction(() => {
+    const oldRow = conn
+      .prepare(
+        `SELECT rowid AS __rowid, * FROM messages
+          WHERE account_id = ? AND folder = ? AND uid = ?`,
+      )
+      .get(fromRef.accountId, fromRef.folder, fromRef.uid) as
+      | Record<string, unknown>
+      | undefined
+    if (!oldRow) return
+    const oldRowid = num(oldRow['__rowid'])
+    // 目标行若已存在（例如同步提前建行），先移除它再以源行为准重建；
+    // 级联删除其资源，避免主键冲突。
+    const existingTarget = conn
+      .prepare(
+        `SELECT rowid AS __rowid FROM messages
+          WHERE account_id = ? AND folder = ? AND uid = ?`,
+      )
+      .get(toRef.accountId, toRef.folder, toRef.uid) as
+      | Record<string, unknown>
+      | undefined
+    if (existingTarget) {
+      conn
+        .prepare('DELETE FROM messages_fts WHERE rowid = ?')
+        .run(num(existingTarget['__rowid']))
+      conn
+        .prepare(
+          `DELETE FROM messages WHERE account_id = ? AND folder = ? AND uid = ?`,
+        )
+        .run(toRef.accountId, toRef.folder, toRef.uid)
+    }
+    // 先读旧资源行，再移动 messages 主键（外键要求目标行先存在）。
+    const resources = conn
+      .prepare(
+        `SELECT resource_key, cache_path, uid_validity FROM message_resources
+          WHERE account_id = ? AND folder = ? AND uid = ?
+          ORDER BY resource_key ASC`,
+      )
+      .all(fromRef.accountId, fromRef.folder, fromRef.uid) as Record<
+      string,
+      unknown
+    >[]
+    conn
+      .prepare('DELETE FROM messages_fts WHERE rowid = ?')
+      .run(oldRowid)
+    const columns = (
+      conn.prepare('PRAGMA table_info(messages)').all() as Record<
+        string,
+        unknown
+      >[]
+    ).map((column) => str(column['name']))
+    const now = Date.now()
+    const values = columns.map((column): string | number | null => {
+      if (column === 'folder') return toRef.folder
+      if (column === 'uid') return toRef.uid
+      if (column === 'deleted_at') return null
+      if (column === 'updated_at') return now
+      const value = oldRow[column]
+      if (typeof value === 'string' || typeof value === 'number') return value
+      if (typeof value === 'bigint') return Number(value)
+      return null
+    })
+    const inserted = conn
+      .prepare(
+        `INSERT INTO messages (${columns.join(', ')})
+         VALUES (${columns.map(() => '?').join(', ')})
+         RETURNING rowid`,
+      )
+      .get(...values) as Record<string, unknown> | undefined
+    for (const row of resources) {
+      const hadUidValidity = optionalNum(row['uid_validity']) !== undefined
+      conn
+        .prepare(
+          `UPDATE message_resources
+              SET folder = ?, uid = ?, cache_path = ?,
+                  uid_validity = ?, updated_at = ?
+            WHERE account_id = ? AND folder = ? AND uid = ?
+              AND resource_key = ?`,
+        )
+        .run(
+          toRef.folder,
+          toRef.uid,
+          migratedCachePath(optionalStr(row['cache_path']), fromRef, toRef),
+          hadUidValidity ? input.uidValidity : null,
+          now,
+          fromRef.accountId,
+          fromRef.folder,
+          fromRef.uid,
+          str(row['resource_key']),
+        )
+    }
+    conn
+      .prepare(
+        `DELETE FROM messages
+          WHERE account_id = ? AND folder = ? AND uid = ?`,
+      )
+      .run(fromRef.accountId, fromRef.folder, fromRef.uid)
+    if (inserted) {
+      reindexMessageRow(conn, {
+        rowid: num(inserted['rowid']),
+        subject: oldRow['subject'],
+        body_text: oldRow['body_text'],
+        from_text: oldRow['from_text'],
+        account_id: toRef.accountId,
+        folder: toRef.folder,
+        uid: toRef.uid,
+      })
+    }
+    updateFolderCounts(conn, fromRef.accountId, fromRef.folder)
+    if (toRef.folder !== fromRef.folder) {
+      updateFolderCounts(conn, toRef.accountId, toRef.folder)
+    }
+  })
+  return null
+}
+
 function attachmentsOf(ref: MailRef): AttachmentMeta[] {
   return database()
     .prepare(
-      `SELECT * FROM attachments
-       WHERE account_id = ? AND folder = ? AND uid = ? ORDER BY part ASC`,
+      `SELECT * FROM message_resources
+       WHERE account_id = ? AND folder = ? AND uid = ?
+         AND kind IN ('attachment', 'inline')
+       ORDER BY part ASC, resource_key ASC`,
     )
     .all(ref.accountId, ref.folder, ref.uid)
     .map(attachmentMetaOf)
@@ -1493,8 +2382,9 @@ function attachmentsByUid(
 ): Map<number, AttachmentMeta[]> {
   const rows = database()
     .prepare(
-      `SELECT * FROM attachments
-       WHERE account_id = ? AND folder = ? ORDER BY part ASC`,
+      `SELECT * FROM message_resources
+       WHERE account_id = ? AND folder = ? AND kind IN ('attachment', 'inline')
+       ORDER BY part ASC, resource_key ASC`,
     )
     .all(accountId, folder)
   const map = new Map<number, AttachmentMeta[]>()
@@ -1510,15 +2400,19 @@ function attachmentsByUid(
 function attachmentMetaOf(row: Record<string, unknown>): AttachmentMeta {
   const encoding = optionalStr(row['encoding'])
   const contentId = optionalStr(row['content_id'])
+  const isInline = str(row['kind']) === 'inline'
   return {
     part: str(row['part']),
     filename: str(row['filename']),
     contentType: str(row['content_type']),
     size: num(row['size']),
     ...(encoding !== undefined ? { encoding } : {}),
-    disposition: str(row['disposition']) === 'inline' ? 'inline' : 'attachment',
+    disposition:
+      str(row['disposition']) === 'inline' || isInline
+        ? 'inline'
+        : 'attachment',
     ...(contentId !== undefined ? { contentId } : {}),
-    isInline: num(row['is_inline']) === 1,
+    isInline,
   }
 }
 
@@ -1603,11 +2497,12 @@ function search(query: MailQuery): Page<MailSummary> {
         `(messages.subject LIKE ? ESCAPE '\\'
           OR messages.body_text LIKE ? ESCAPE '\\'
           OR EXISTS (
-            SELECT 1 FROM attachments a
-             WHERE a.account_id = messages.account_id
-               AND a.folder = messages.folder
-               AND a.uid = messages.uid
-               AND a.filename LIKE ? ESCAPE '\\'
+            SELECT 1 FROM message_resources r
+             WHERE r.account_id = messages.account_id
+               AND r.folder = messages.folder
+               AND r.uid = messages.uid
+               AND r.kind = 'attachment'
+               AND r.filename LIKE ? ESCAPE '\\'
           ))`,
       )
       params.push(pattern, pattern, pattern)
@@ -1884,40 +2779,79 @@ function resetBodyCacheFlagsFor(input: { refs: MailRef[] }): number {
   }
   const conn = database()
   let changed = 0
-  for (const group of byFolder.values()) {
-    for (let i = 0; i < group.uids.length; i += 500) {
-      const batch = group.uids.slice(i, i + 500)
-      const placeholders = batch.map(() => '?').join(',')
-      const result = conn
-        .prepare(
-          `UPDATE messages SET body_cached = 0, body_bytes = 0
-           WHERE body_cached = 1 AND account_id = ? AND folder = ?
-             AND uid IN (${placeholders})`,
-        )
-        .run(group.accountId, group.folder, ...batch)
-      changed += Number(result.changes)
+  const now = Date.now()
+  transaction(() => {
+    for (const group of byFolder.values()) {
+      for (let i = 0; i < group.uids.length; i += 500) {
+        const batch = group.uids.slice(i, i + 500)
+        const placeholders = batch.map(() => '?').join(',')
+        const result = conn
+          .prepare(
+            `UPDATE messages SET body_cached = 0, body_bytes = 0
+             WHERE body_cached = 1 AND account_id = ? AND folder = ?
+               AND uid IN (${placeholders})`,
+          )
+          .run(group.accountId, group.folder, ...batch)
+        changed += Number(result.changes)
+        conn
+          .prepare(
+            `UPDATE message_resources
+                SET cache_path = NULL, cache_state = 'none',
+                    uid_validity = NULL, fetched_at = NULL,
+                    last_error = NULL, updated_at = ?
+              WHERE account_id = ? AND folder = ? AND kind IN ('inline', 'remote')
+                AND uid IN (${placeholders})`,
+          )
+          .run(now, group.accountId, group.folder, ...batch)
+      }
     }
-  }
+  })
   return changed
 }
 
 /** 正文缓存清理后重置标记；不传 accountId 时覆盖全部账号。 */
 function resetBodyCacheFlags(input: { accountId?: string }): number {
   const conn = database()
-  const result = input.accountId
-    ? conn
+  const now = Date.now()
+  let changed = 0
+  transaction(() => {
+    const result = input.accountId
+      ? conn
+          .prepare(
+            `UPDATE messages SET body_cached = 0, body_bytes = 0
+             WHERE body_cached = 1 AND account_id = ?`,
+          )
+          .run(input.accountId)
+      : conn
+          .prepare(
+            `UPDATE messages SET body_cached = 0, body_bytes = 0
+             WHERE body_cached = 1`,
+          )
+          .run()
+    changed = Number(result.changes)
+    if (input.accountId) {
+      conn
         .prepare(
-          `UPDATE messages SET body_cached = 0, body_bytes = 0
-           WHERE body_cached = 1 AND account_id = ?`,
+          `UPDATE message_resources
+              SET cache_path = NULL, cache_state = 'none',
+                  uid_validity = NULL, fetched_at = NULL,
+                  last_error = NULL, updated_at = ?
+            WHERE account_id = ? AND kind IN ('inline', 'remote')`,
         )
-        .run(input.accountId)
-    : conn
+        .run(now, input.accountId)
+    } else {
+      conn
         .prepare(
-          `UPDATE messages SET body_cached = 0, body_bytes = 0
-           WHERE body_cached = 1`,
+          `UPDATE message_resources
+              SET cache_path = NULL, cache_state = 'none',
+                  uid_validity = NULL, fetched_at = NULL,
+                  last_error = NULL, updated_at = ?
+            WHERE kind IN ('inline', 'remote')`,
         )
-        .run()
-  return Number(result.changes)
+        .run(now)
+    }
+  })
+  return changed
 }
 
 function setBodyText(input: { ref: MailRef; text: string }): null {
@@ -1952,39 +2886,9 @@ function upsertAttachments(input: {
 }): null {
   const conn = database()
   transaction(() => {
-    const statement = conn.prepare(
-      `
-      INSERT INTO attachments (
-        account_id, folder, uid, part, filename, content_type, size,
-        content_id, disposition, is_inline, encoding, saved_path, saved_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(account_id, folder, uid, part) DO UPDATE SET
-        filename = excluded.filename,
-        content_type = excluded.content_type,
-        size = excluded.size,
-        content_id = excluded.content_id,
-        disposition = excluded.disposition,
-        is_inline = excluded.is_inline,
-        encoding = excluded.encoding
-    `,
-    )
-    for (const item of input.items) {
-      statement.run(
-        input.ref.accountId,
-        input.ref.folder,
-        input.ref.uid,
-        item.part,
-        item.filename || null,
-        item.contentType || null,
-        item.size,
-        item.contentId ?? null,
-        item.disposition,
-        item.isInline ? 1 : 0,
-        item.encoding ?? null,
-        item.savedPath ?? null,
-        item.savedAt ?? null,
-      )
-    }
+    replaceAttachmentResources(conn, input.ref, input.items, {
+      preserveCache: true,
+    })
     // 附件文件名参与 FTS，文件名变化后必须重建该邮件的索引。
     const written = conn
       .prepare(
@@ -2006,8 +2910,10 @@ function upsertAttachments(input: {
 function listAttachments(ref: MailRef): AttachmentRow[] {
   return database()
     .prepare(
-      `SELECT * FROM attachments
-       WHERE account_id = ? AND folder = ? AND uid = ? ORDER BY part ASC`,
+      `SELECT * FROM message_resources
+       WHERE account_id = ? AND folder = ? AND uid = ?
+         AND kind IN ('attachment', 'inline')
+       ORDER BY part ASC, resource_key ASC`,
     )
     .all(ref.accountId, ref.folder, ref.uid)
     .map(attachmentRowOf)
@@ -2017,15 +2923,24 @@ function setAttachmentSaved(input: {
   ref: MailRef
   part: string
   savedPath: string
+  contentSha256?: string
 }): null {
+  const now = Date.now()
   database()
     .prepare(
-      `UPDATE attachments SET saved_path = ?, saved_at = ?
-       WHERE account_id = ? AND folder = ? AND uid = ? AND part = ?`,
+      `UPDATE message_resources
+          SET saved_path = ?, saved_at = ?,
+              content_sha256 = COALESCE(?, content_sha256),
+              updated_at = ?
+        WHERE account_id = ? AND folder = ? AND uid = ?
+          AND kind IN ('attachment', 'inline')
+          AND part = ?`,
     )
     .run(
       input.savedPath,
-      Date.now(),
+      now,
+      input.contentSha256 ?? null,
+      now,
       input.ref.accountId,
       input.ref.folder,
       input.ref.uid,
@@ -2052,8 +2967,12 @@ function largeAttachmentSaveRowOf(
 function listLargeAttachmentSaves(ref: MailRef): LargeAttachmentSaveRow[] {
   return database()
     .prepare(
-      `SELECT * FROM large_attachment_saves
-       WHERE account_id = ? AND folder = ? AND uid = ? ORDER BY item_id ASC`,
+      `SELECT * FROM message_resources
+       WHERE account_id = ? AND folder = ? AND uid = ?
+         AND kind = 'large'
+         AND item_id IS NOT NULL AND item_id <> ''
+         AND saved_path IS NOT NULL AND saved_path <> ''
+       ORDER BY item_id ASC`,
     )
     .all(ref.accountId, ref.folder, ref.uid)
     .map(largeAttachmentSaveRowOf)
@@ -2065,28 +2984,19 @@ function setLargeAttachmentSaved(input: {
   filename: string
   size: number
   savedPath: string
+  contentSha256?: string
 }): null {
-  database()
-    .prepare(
-      `INSERT INTO large_attachment_saves (
-         account_id, folder, uid, item_id, filename, size, saved_path, saved_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(account_id, folder, uid, item_id) DO UPDATE SET
-         filename = excluded.filename,
-         size = excluded.size,
-         saved_path = excluded.saved_path,
-         saved_at = excluded.saved_at`,
-    )
-    .run(
-      input.ref.accountId,
-      input.ref.folder,
-      input.ref.uid,
-      input.itemId,
-      input.filename || null,
-      input.size,
-      input.savedPath,
-      Date.now(),
-    )
+  const conn = database()
+  upsertResourceRow(conn, input.ref, {
+    resourceKey: `large:${input.itemId}`,
+    kind: 'large',
+    itemId: input.itemId,
+    filename: input.filename || null,
+    size: input.size,
+    savedPath: input.savedPath,
+    savedAt: Date.now(),
+    ...(input.contentSha256 ? { contentSha256: input.contentSha256 } : {}),
+  })
   return null
 }
 
@@ -2107,7 +3017,10 @@ function stats(): StoreStats {
     unread: count(
       'SELECT COUNT(*) AS n FROM messages WHERE unread = 1 AND deleted_at IS NULL',
     ),
-    attachments: count('SELECT COUNT(*) AS n FROM attachments'),
+    attachments: count(
+      `SELECT COUNT(*) AS n FROM message_resources
+        WHERE kind IN ('attachment', 'inline')`,
+    ),
     bodyBytes: count(
       'SELECT COALESCE(SUM(body_bytes), 0) AS n FROM messages WHERE deleted_at IS NULL',
     ),
@@ -2139,12 +3052,12 @@ function contactsSearch(input: {
   return database()
     .prepare(
       `SELECT * FROM contacts
-       WHERE (account_id IS NULL OR account_id = ?)
+       WHERE (? IS NULL OR account_id IS NULL OR account_id = ?)
          AND (name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')
        ORDER BY COALESCE(last_used_at, 0) DESC, use_count DESC, updated_at DESC
        LIMIT ?`,
     )
-    .all(input.accountId, pattern, pattern, limit)
+    .all(input.accountId, input.accountId, pattern, pattern, limit)
     .map(contactOfRow)
 }
 

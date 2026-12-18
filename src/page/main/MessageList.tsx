@@ -6,7 +6,6 @@ import {
   ArrowUp,
   AtSign,
   Download,
-  Flag,
   Forward,
   Loader2,
   Mail,
@@ -16,6 +15,7 @@ import {
   Reply,
   Search,
   SlidersHorizontal,
+  Star,
   Trash2,
   X,
 } from 'lucide-react'
@@ -386,7 +386,7 @@ export function MessageList({
                 title={item.flagged ? '取消星标' : '加星标'}
                 onClick={() => onToggleFlag(item)}
               >
-                <Flag size={14} />
+                <Star size={14} fill={item.flagged ? 'currentColor' : 'none'} />
               </button>
               <button
                 type="button"

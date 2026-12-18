@@ -41,6 +41,10 @@ import {
 import { buildComposeExtensions } from './extensions'
 import { isEditorEmpty } from './editor-state'
 import { serializeComposeHtml } from './serialize'
+import {
+  MAX_INLINE_IMAGE_BYTES as MAX_EDITOR_IMAGE_BYTES,
+  MAX_INLINE_IMAGE_TOTAL_BYTES as MAX_EDITOR_IMAGE_TOTAL_BYTES,
+} from '../../../../shared/limits'
 
 export interface RichTextEditorHandle {
   /** 草稿用：保留 data-quote-*，重新打开时可恢复引用块。 */
@@ -121,7 +125,9 @@ export const RichTextEditor = forwardRef<
           editorImageBytes(current.getHTML()) + result.bytes >
           MAX_EDITOR_IMAGE_TOTAL_BYTES
         ) {
-          errorRef.current?.('正文图片总大小不能超过 3MB')
+          errorRef.current?.(
+            `正文图片总大小不能超过 ${MAX_EDITOR_IMAGE_TOTAL_BYTES / 1024 / 1024}MB`,
+          )
           break
         }
         current
@@ -173,7 +179,7 @@ export const RichTextEditor = forwardRef<
         )
         if (sanitized.dropped) {
           errorRef.current?.(
-            '部分图片未插入：单张不能超过 1MB，正文图片总量不能超过 3MB',
+            `部分图片未插入：单张不能超过 ${MAX_EDITOR_IMAGE_BYTES / 1024 / 1024}MB，正文图片总量不能超过 ${MAX_EDITOR_IMAGE_TOTAL_BYTES / 1024 / 1024}MB`,
           )
         }
         return sanitized.html
@@ -886,9 +892,6 @@ const EDITOR_IMAGE_TYPES = new Set([
   'image/gif',
   'image/webp',
 ])
-const MAX_EDITOR_IMAGE_BYTES = 1024 * 1024
-const MAX_EDITOR_IMAGE_TOTAL_BYTES = 3 * 1024 * 1024
-
 function imageFilesOf(files: FileList | null | undefined): File[] {
   if (!files) return []
   return Array.from(files).filter(
@@ -899,7 +902,9 @@ function imageFilesOf(files: FileList | null | undefined): File[] {
 async function validateImageFile(
   file: File,
 ): Promise<{ dataUrl: string; bytes: number } | string> {
-  if (file.size > MAX_EDITOR_IMAGE_BYTES) return '单张图片不能超过 1MB'
+  if (file.size > MAX_EDITOR_IMAGE_BYTES) {
+    return `单张图片不能超过 ${MAX_EDITOR_IMAGE_BYTES / 1024 / 1024}MB`
+  }
   const head = new Uint8Array(await file.slice(0, 16).arrayBuffer())
   const detected = detectImageType(head)
   if (!detected || !EDITOR_IMAGE_TYPES.has(detected)) {

@@ -22,7 +22,9 @@ import type { CachedBody } from '../src/shared/types'
 import { MemoryStore } from './memory-store'
 import type { ImapConnection } from '../src/logic/sync/connection'
 import { MAX_INLINE_IMAGE_BYTES } from '../src/logic/mime/inline-image'
+import { sha256Hex } from '../src/logic/content-hash'
 import { EmailTransport, type MailBackend } from '../src/logic/transport'
+import { inlineResourceKey, remoteResourceKey } from '../src/logic/resource-keys'
 import {
   DRAFTS_REF,
   draftRef,
@@ -472,6 +474,191 @@ test('资源 read 返回本页正文与内嵌图', async () => {
   assert.ok(client.partQueries().flat().some((item) => item.key === '3'))
   const cached = await store.readBody('acc-1', 'INBOX', 21, 100)
   assert.equal(cached?.inlineImages?.[0]?.contentId, 'pic')
+})
+
+test('资源 read：远程图片命中缓存直接返回，不联网也不重新下载', async () => {
+  const url = 'https://cdn.example/remote.png'
+  const html = `<p>正文</p><img src="${url}" alt="远程">`
+  const summary = summaryOf({ uid: 50, bodyCached: true })
+  const { client, store, transport, seedTask } = setup(summary, async (target) => {
+    await seedCachedHtml(target, summary, html)
+    await target.writeRemoteImage(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 50 },
+      100,
+      {
+        url,
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+      },
+    )
+  })
+  await seedTask
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 50))
+  assert.equal(items[0]?.type, 'email')
+  assert.equal(items[0]?.text, '正文\n\n[[图片 1]]')
+  assert.deepEqual(items[0]?.images, [
+    {
+      index: 1,
+      alt: '远程',
+      contentType: 'image/png',
+      size: PNG_BYTES.byteLength,
+      status: 'attached',
+    },
+  ])
+  const image = items[1]
+  assert.equal(image?.type, 'image')
+  const block = image?.['image'] as { data: string; mimeType: string }
+  assert.equal(block.mimeType, 'image/png')
+  assert.ok(Buffer.from(block.data, 'base64').equals(PNG_BYTES))
+  assert.equal(client.calls.length, 0)
+  // 缓存命中保持原样，不会触发清理或覆盖写入。
+  assert.ok(
+    await store.readRemoteImage(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 50 },
+      100,
+      url,
+    ),
+  )
+  const remoteRows = await store.listResources(
+    { accountId: 'acc-1', folder: 'INBOX', uid: 50 },
+    'remote',
+  )
+  const remoteRow = remoteRows.find(
+    (row) => row.resourceKey === remoteResourceKey(url),
+  )
+  assert.ok(remoteRow)
+  assert.equal(remoteRow.kind, 'remote')
+  assert.equal(remoteRow.url, url)
+  assert.equal(remoteRow.cacheState, 'cached')
+  assert.equal(remoteRow.contentType, 'image/png')
+  assert.equal(remoteRow.size, PNG_BYTES.byteLength)
+  assert.equal(remoteRow.uidValidity, 100)
+  assert.match(remoteRow.cachePath ?? '', /resources\/remote-/)
+  assert.equal(typeof remoteRow.fetchedAt, 'number')
+})
+
+test('资源 read：远程图片走安全代理失败时只标记该图，不打断正文', async () => {
+  const url = 'http://127.0.0.1/remote.png'
+  const html = `<p>正文</p><img src="${url}" alt="内网">`
+  const summary = summaryOf({ uid: 51, bodyCached: true })
+  const { client, store, transport, seedTask } = setup(summary, async (target) => {
+    await seedCachedHtml(target, summary, html)
+  })
+  await seedTask
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 51))
+  assert.equal(items.length, 1)
+  assert.equal(items[0]?.text, '正文\n\n[[图片 1]]')
+  const meta = (items[0]?.images as Array<Record<string, unknown>>)[0]
+  assert.equal(meta?.['status'], 'unavailable')
+  assert.match(String(meta?.['reason'] ?? ''), /远程图片加载失败.*不可访问/)
+  assert.equal(client.calls.length, 0)
+  const remoteRow = (
+    await store.listResources(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 51 },
+      'remote',
+    )
+  ).find((row) => row.resourceKey === remoteResourceKey(url))
+  assert.ok(remoteRow)
+  assert.equal(remoteRow.cacheState, 'failed')
+  assert.equal(remoteRow.cachePath, undefined)
+  assert.match(remoteRow.lastError ?? '', /不可访问/)
+})
+
+test('资源 read：隐藏追踪像素不占位也不触发加载', async () => {
+  const visibleUrl = 'https://cdn.example/visible.png'
+  const html =
+    '<p>a<img src="http://127.0.0.1/track.gif" width="1" height="1">b</p>' +
+    `<p><img src="${visibleUrl}" alt="可见"></p>`
+  const summary = summaryOf({ uid: 52, bodyCached: true })
+  const { client, transport, seedTask } = setup(summary, async (target) => {
+    await seedCachedHtml(target, summary, html)
+    await target.writeRemoteImage(
+      { accountId: 'acc-1', folder: 'INBOX', uid: 52 },
+      100,
+      {
+        url: visibleUrl,
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+      },
+    )
+  })
+  await seedTask
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 52))
+  assert.equal(items[0]?.text, 'ab\n\n[[图片 1]]')
+  assert.equal(items.length, 2)
+  assert.equal(
+    (items[0]?.images as Array<Record<string, unknown>>)[0]?.['status'],
+    'attached',
+  )
+  assert.equal(client.calls.length, 0)
+})
+
+test('资源 read：内嵌图与远程图共享单封 20 MB 总量预算', async () => {
+  const each = Buffer.alloc(4 * 1024 * 1024)
+  PNG_BYTES.copy(each)
+  const eachBase64 = each.toString('base64')
+  const urls = Array.from(
+    { length: 5 },
+    (_, index) => `https://cdn.example/big-${index + 1}.png`,
+  )
+  const html =
+    '<p>正文</p><img src="cid:inline">' +
+    urls.map((url, index) => `<img src="${url}" alt="远程 ${index + 1}">`).join('')
+  const summary = summaryOf({ uid: 53, bodyCached: true })
+  const { client, transport, seedTask } = setup(summary, async (target) => {
+    const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 53 }
+    await target.setBodyCache(ref, true, 10)
+    await target.write(ref, {
+      schema: 3,
+      uidValidity: 100,
+      text: '正文',
+      html,
+      inlineImages: [
+        {
+          contentId: 'inline',
+          contentType: 'image/png',
+          size: PNG_BYTES.byteLength,
+          dataUrl: `data:image/png;base64,${PNG_BASE64}`,
+        },
+      ],
+      textTruncated: false,
+      htmlTruncated: false,
+      fetchedAt: Date.now(),
+    })
+    for (const url of urls) {
+      assert.equal(
+        await target.writeRemoteImage(ref, 100, {
+          url,
+          contentType: 'image/png',
+          size: each.byteLength,
+          dataUrl: `data:image/png;base64,${eachBase64}`,
+        }),
+        true,
+      )
+    }
+  })
+  await seedTask
+
+  const items = await transport.read(messageRef('acc-1', 'INBOX', 53))
+  const metas = items[0]?.images as Array<Record<string, unknown>>
+  assert.equal(metas.length, 6)
+  assert.equal(metas[0]?.['status'], 'attached')
+  for (let index = 1; index <= 4; index += 1) {
+    assert.equal(metas[index]?.['status'], 'attached')
+  }
+  assert.equal(metas[5]?.['status'], 'unavailable')
+  assert.match(
+    String(metas[5]?.['reason'] ?? ''),
+    /超过单封 20 MB 图片总量上限/,
+  )
+  // 1 个正文条目 + 5 张随页返回的图片（内嵌 1 + 远程 4）。
+  assert.equal(items.length, 6)
+  assert.equal(client.calls.length, 0)
 })
 
 test('资源 read 按 offset 分页纯文本正文', async () => {
@@ -1043,7 +1230,7 @@ test('正文缓存命中时不发起 FETCH', async () => {
   const summary = summaryOf({ uid: 12, bodyCached: true })
   const { client, transport, seedTask } = setup(summary, async (store) => {
     await store.write({ accountId: 'acc-1', folder: 'INBOX', uid: 12 }, {
-      schema: 2,
+      schema: 3,
       uidValidity: 100,
       text: '缓存正文',
       textTruncated: false,
@@ -1463,6 +1650,10 @@ test('附件下载：用户设置的下载目录优先于旧的保存路径', as
       rows.find((row) => row.part === '3')?.savedPath,
       expected,
     )
+    assert.equal(
+      (await store.listResources(mailRef, 'attachment'))[0]?.contentSha256,
+      sha256Hex('附件内容'),
+    )
     // 既不写工作区，也不写回旧目录。
     assert.deepEqual([...written.keys()], [])
     assert.equal(await stat(oldPath).catch(() => null), null)
@@ -1766,7 +1957,7 @@ async function seedCachedHtml(
   }
   await store.setBodyCache(ref, true, 10)
   await store.write(ref, {
-    schema: 2,
+    schema: 3,
     uidValidity: summary.uidValidity,
     text: '见附件',
     html,
@@ -1865,6 +2056,109 @@ test('locate：只查本地状态，区分已保存、文件缺失与大小不�
     // 返回里不能出现服务商下载地址；本地路径只以 file:// 引用形式出现。
     const serialized = JSON.stringify(located)
     assert.ok(!serialized.includes('work.aliyun.com'))
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('按保存路径反查来源邮件：支持 file://、绝对路径规范化、跨邮件与软删标记', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-saved-locate-'))
+  try {
+    const savedPath = join(tempDir, '设计 图.png')
+    const active = summaryOf({
+      uid: 7,
+      subject: '设计稿',
+      from: [{ name: '设计师', addr: 'design@example.com' }],
+    })
+    const deleted = summaryOf({
+      uid: 9,
+      subject: '旧稿',
+      deletedAt: 123,
+    })
+    const { store, client, transport, seedTask } = setup(
+      active,
+      async (target) => {
+        await target.upsertMessages([deleted])
+        await target.upsertResources(
+          { accountId: 'acc-1', folder: 'INBOX', uid: 7 },
+          [
+            {
+              resourceKey: 'inline:pic',
+              kind: 'inline',
+              contentId: 'pic',
+              filename: '设计 图.png',
+              contentType: 'image/png',
+              size: PNG_BYTES.byteLength,
+              savedPath,
+              savedAt: 100,
+            },
+          ],
+        )
+        await target.upsertResources(
+          { accountId: 'acc-1', folder: 'INBOX', uid: 9 },
+          [
+            {
+              resourceKey: 'remote:old',
+              kind: 'remote',
+              filename: '旧图.png',
+              contentType: 'image/png',
+              size: 10,
+              savedPath,
+              savedAt: 200,
+            },
+          ],
+        )
+      },
+    )
+    await seedTask
+
+    const result = await transport.locateSavedFile(
+      pathToFileURL(savedPath).href,
+    )
+    assert.equal(result.path, savedPath)
+    assert.deepEqual(
+      result.matches.map((item) => [
+        item.kind,
+        item.email.ref,
+        item.email.deleted ?? false,
+        item.savedAt,
+        item.name,
+      ]),
+      [
+        ['remote', 'email://acc-1/INBOX/9', true, 200, '旧图.png'],
+        ['inline', 'email://acc-1/INBOX/7', false, 100, '设计 图.png'],
+      ],
+    )
+    const activeMatch = result.matches[1]
+    assert.equal(activeMatch?.email.subject, '设计稿')
+    assert.equal(activeMatch?.email.from, '设计师 <design@example.com>')
+    assert.equal(activeMatch?.email.date, active.date)
+    assert.equal(activeMatch?.contentType, 'image/png')
+    assert.equal(activeMatch?.size, PNG_BYTES.byteLength)
+    // 纯本地查询，不触达 IMAP。
+    assert.equal(client.calls.length, 0)
+
+    // 裸绝对路径与带 .. 的路径都规范化为保存时的路径。
+    const bare = await transport.locateSavedFile(savedPath)
+    assert.deepEqual(bare, result)
+    const dotted = await transport.locateSavedFile(
+      join(tempDir, 'sub', '..', '设计 图.png'),
+    )
+    assert.equal(dotted.path, savedPath)
+    assert.equal(dotted.matches.length, 2)
+
+    await assert.rejects(
+      async () => transport.locateSavedFile('relative.png'),
+      /绝对路径/,
+    )
+    await assert.rejects(
+      async () => transport.locateSavedFile('   '),
+      /缺少本地文件路径/,
+    )
+    const none = await transport.locateSavedFile(
+      join(tempDir, 'missing.png'),
+    )
+    assert.deepEqual(none.matches, [])
   } finally {
     await rm(tempDir, { recursive: true, force: true })
   }
@@ -2006,7 +2300,465 @@ test('saveLargeTo：优先复制本地副本并把新目标写回保存记录', 
     })
     assert.equal(records[0]?.savedPath, destination)
     assert.equal(records[0]?.size, 7)
+    const largeResource = (
+      await store.listResources(
+        { accountId: 'acc-1', folder: 'INBOX', uid: 10 },
+        'large',
+      )
+    )[0]
+    assert.equal(largeResource?.savedPath, destination)
+    assert.equal(largeResource?.contentSha256, sha256Hex('ZIPDATA'))
   } finally {
     await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('saveLargeTo：保存记录写入失败只记日志，不影响文件写出', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-save-large-fail-'))
+  try {
+    const source = join(tempDir, '包.zip')
+    const destination = join(tempDir, '另存.zip')
+    await writeFile(source, 'ZIPDATA')
+    const summary = summaryOf({ uid: 10, bodyCached: true })
+    const { store, transport, seedTask, logs } = setup(
+      summary,
+      async (target) => {
+        const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 10 }
+        await seedCachedHtml(
+          target,
+          summary,
+          largeHtmlOf([{ id: 'item-ok', name: '包.zip', size: '7KB' }]),
+        )
+        await target.setLargeAttachmentSaved({
+          ref,
+          itemId: 'item-ok',
+          filename: '包.zip',
+          size: 7,
+          savedPath: source,
+        })
+      },
+    )
+    await seedTask
+    store.setLargeAttachmentSaved = async () => {
+      throw new Error('资源表不可写')
+    }
+
+    const saved = await transport.saveLargeAttachmentTo(
+      messageRef('acc-1', 'INBOX', 10),
+      0,
+      destination,
+    )
+    assert.equal(saved.name, '包.zip')
+    assert.equal(saved.size, 7)
+    assert.equal(await readFile(destination, 'utf8'), 'ZIPDATA')
+    assert.ok(
+      logs.some((line) => line.includes('超大附件保存记录写入失败')),
+      '应记录保存记录写入失败日志',
+    )
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('正文资源状态：首屏登记内嵌图占位与远程图元数据，分步加载后更新为 cached', async () => {
+  const remoteUrl = 'https://cdn.example/status.png'
+  const html = `<p>正文</p><img src="cid:pic"><img src="${remoteUrl}">`
+  const summary = summaryOf({
+    uid: 61,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: html.length },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from(html))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+  const ref = { accountId: 'acc-1', folder: 'INBOX', uid: 61 }
+
+  await transport.payloadFastOf(messageRef('acc-1', 'INBOX', 61))
+  const initial = await store.listResources(ref)
+  const pendingInline = initial.find(
+    (row) => row.resourceKey === inlineResourceKey('pic'),
+  )
+  assert.ok(pendingInline)
+  assert.equal(pendingInline.kind, 'inline')
+  assert.equal(pendingInline.contentId, 'pic')
+  assert.equal(pendingInline.part, '3')
+  assert.equal(pendingInline.cacheState, 'none')
+  assert.equal(pendingInline.cachePath, undefined)
+  assert.equal(pendingInline.uidValidity, undefined)
+  const remoteMeta = initial.find(
+    (row) => row.resourceKey === remoteResourceKey(remoteUrl),
+  )
+  assert.ok(remoteMeta)
+  assert.equal(remoteMeta.kind, 'remote')
+  assert.equal(remoteMeta.url, remoteUrl)
+  assert.equal(remoteMeta.cacheState, 'none')
+
+  await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 61),
+    'pic',
+  )
+  const loaded = (
+    await store.listResources(ref, 'inline')
+  ).find((row) => row.resourceKey === inlineResourceKey('pic'))
+  assert.ok(loaded)
+  assert.equal(loaded.cacheState, 'cached')
+  assert.equal(loaded.contentType, 'image/png')
+  assert.equal(loaded.size, PNG_BYTES.byteLength)
+  assert.match(loaded.cachePath ?? '', /resources\/inline-/)
+  assert.equal(loaded.uidValidity, 100)
+  assert.equal(typeof loaded.fetchedAt, 'number')
+
+  // 重新打开命中缓存时不能把已加载的内嵌图降级。
+  await transport.payloadFastOf(messageRef('acc-1', 'INBOX', 61))
+  const reopened = (
+    await store.listResources(ref, 'inline')
+  ).find((row) => row.resourceKey === inlineResourceKey('pic'))
+  assert.equal(reopened?.cacheState, 'cached')
+})
+
+test('正文资源状态登记失败只记日志，不影响正文读取与内嵌图加载', async () => {
+  const html = '<p>正文</p><img src="cid:pic">'
+  const summary = summaryOf({
+    uid: 62,
+    bodyParts: [
+      { part: '1', type: 'text/html', charset: 'utf-8', encoding: '7bit', size: html.length },
+    ],
+    attachments: [
+      {
+        part: '3',
+        filename: 'pic.png',
+        contentType: 'image/png',
+        size: PNG_BYTES.byteLength,
+        encoding: 'base64',
+        disposition: 'inline',
+        contentId: 'pic',
+        isInline: true,
+      },
+    ],
+    singlePart: true,
+  })
+  const { store, client, transport, logs, seedTask } = setup(summary)
+  await seedTask
+  client.parts.set('TEXT', Buffer.from(html))
+  client.parts.set('3', Buffer.from(PNG_BASE64))
+  store.upsertResources = async () => {
+    throw new Error('资源表不可写')
+  }
+
+  const payload = await transport.payloadFastOf(
+    messageRef('acc-1', 'INBOX', 62),
+  )
+  assert.equal(payload.body.html, html)
+  const image = await transport.loadInlineImage(
+    messageRef('acc-1', 'INBOX', 62),
+    'pic',
+  )
+  assert.match(image.dataUrl, /^data:image\/png;base64,/)
+  assert.ok(logs.some((line) => line.includes('正文资源状态登记失败')))
+  assert.ok(logs.some((line) => line.includes('内嵌图片资源状态写入失败')))
+})
+
+test('locateSavedFile：路径与内容 SHA-256 联合匹配，区分已校验与降级结果', async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'email-locate-hash-'))
+  try {
+    const p1 = join(tempDir, 'p1.png')
+    const p2 = join(tempDir, 'p2.png')
+    const legacyFile = join(tempDir, 'legacy.png')
+    const changedFile = join(tempDir, 'changed.png')
+    const otherPath = join(tempDir, 'other.png')
+    const missingPath = join(tempDir, 'missing.png')
+    const missingWithHash = join(tempDir, 'missing-with-hash.bin')
+    const dirPath = join(tempDir, 'a-directory')
+    await writeFile(p1, 'content-A')
+    await writeFile(p2, 'content-A')
+    await writeFile(legacyFile, 'legacy-bytes')
+    await writeFile(changedFile, 'content-B')
+    await writeFile(otherPath, 'content-B')
+    await mkdir(dirPath)
+    const hashA = sha256Hex('content-A')
+    const hashB = sha256Hex('content-B')
+    const hashS = sha256Hex('content-S')
+
+    const summary = summaryOf({ uid: 1, subject: '邮件 1' })
+    const { store, client, transport, seedTask } = setup(summary, async (target) => {
+      const others = Array.from({ length: 12 }, (_, index) =>
+        summaryOf({ uid: index + 2, subject: `邮件 ${index + 2}` }),
+      )
+      await target.upsertMessages(others)
+      const add = async (
+        uid: number,
+        input: Record<string, unknown>,
+      ): Promise<void> => {
+        await target.upsertResources(
+          { accountId: 'acc-1', folder: 'INBOX', uid },
+          [
+            {
+              resourceKey: `r:${uid}`,
+              kind: 'attachment',
+              part: '2',
+              contentType: 'image/png',
+              size: 10,
+              ...input,
+            } as Parameters<typeof target.upsertResources>[1][number],
+          ],
+        )
+      }
+      await add(1, {
+        filename: '图A.png',
+        savedPath: p1,
+        savedAt: 100,
+        contentSha256: hashA,
+      })
+      await add(2, {
+        filename: '误记.png',
+        savedPath: p1,
+        savedAt: 300,
+        contentSha256: hashB,
+      })
+      await add(3, {
+        filename: '同内容B.png',
+        savedPath: p2,
+        savedAt: 200,
+        contentSha256: hashA,
+      })
+      await add(4, {
+        filename: '已发送.png',
+        contentSha256: hashA,
+      })
+      await add(5, {
+        filename: '旧无哈希.png',
+        savedPath: p1,
+        savedAt: 400,
+      })
+      await add(6, {
+        filename: '旧数据.png',
+        savedPath: legacyFile,
+        savedAt: 150,
+      })
+      await add(7, {
+        filename: '旧内容.png',
+        savedPath: changedFile,
+        savedAt: 120,
+        contentSha256: hashA,
+      })
+      await add(8, {
+        filename: '新内容.png',
+        savedPath: changedFile,
+        savedAt: 220,
+        contentSha256: hashB,
+      })
+      await add(9, {
+        filename: '同内容C.png',
+        savedPath: otherPath,
+        savedAt: 180,
+        contentSha256: hashB,
+      })
+      await add(10, {
+        filename: '缺失.png',
+        savedPath: missingPath,
+        savedAt: 130,
+      })
+      await add(11, {
+        filename: '缺失有哈希.png',
+        savedPath: missingWithHash,
+        savedAt: 140,
+        contentSha256: hashS,
+      })
+      await add(12, {
+        filename: '目录.png',
+        savedPath: dirPath,
+        savedAt: 160,
+      })
+      await add(13, {
+        kind: 'remote',
+        filename: '远程图.png',
+        savedPath: p1,
+        savedAt: 90,
+        contentSha256: hashA,
+        url: 'https://secret.example/tracker.png',
+        cachePath: 'cache/acc-1/folders/INBOX/bodies/13/resources/remote-abc.bin',
+        cacheState: 'cached',
+      })
+    })
+    await seedTask
+
+    // 文件可读：只保留内容哈希命中的行；同路径且同哈希标记 path+hash。
+    const p1Result = await transport.locateSavedFile(p1)
+    assert.equal(p1Result.path, p1)
+    assert.equal(p1Result.contentHash, hashA)
+    const p1ByUid = new Map(
+      p1Result.matches.map((item) => [item.email.ref.split('/').pop(), item]),
+    )
+    // 同路径但哈希不符/无哈希的行（2、5）被丢弃。
+    assert.equal(p1ByUid.has('2'), false)
+    assert.equal(p1ByUid.has('5'), false)
+    const match1 = p1ByUid.get('1')
+    assert.equal(match1?.match, 'path+hash')
+    assert.equal(match1?.verified, true)
+    assert.equal(match1?.savedPath, p1)
+    assert.equal(match1?.contentSha256, hashA)
+    assert.equal(match1?.name, '图A.png')
+    // 同内容另一封邮件：仅 hash 命中，保留记录里的原保存路径。
+    const match3 = p1ByUid.get('3')
+    assert.equal(match3?.match, 'hash')
+    assert.equal(match3?.verified, true)
+    assert.equal(match3?.savedPath, p2)
+    assert.equal(match3?.contentSha256, hashA)
+    // 已发送副本没有 savedPath，但 hash 命中。
+    const sentMatch = p1ByUid.get('4')
+    assert.equal(sentMatch?.match, 'hash')
+    assert.equal(sentMatch?.verified, true)
+    assert.equal(sentMatch?.savedPath, undefined)
+    assert.equal(sentMatch?.contentSha256, hashA)
+    const remoteMatch = p1ByUid.get('13')
+    assert.equal(remoteMatch?.match, 'path+hash')
+    assert.equal(remoteMatch?.verified, true)
+    // path+hash 优先排序，同优先级按 saved_at 倒序。
+    assert.deepEqual(
+      p1Result.matches.slice(0, 2).map((item) => item.email.ref.split('/').pop()),
+      ['1', '13'],
+    )
+    // 不访问网络，也不泄露缓存/数据库/远程地址与资源键。
+    assert.equal(client.calls.length, 0)
+    const serialized = JSON.stringify(p1Result)
+    for (const needle of [
+      'secret.example',
+      'cache/',
+      'mail.db',
+      'resourceKey',
+      'cacheState',
+    ]) {
+      assert.equal(
+        serialized.includes(needle),
+        false,
+        `结果不应包含 ${needle}`,
+      )
+    }
+
+    // 文件改名为 p2：p2 对应行 path+hash，其余同内容行 hash。
+    const p2Result = await transport.locateSavedFile(p2)
+    assert.equal(p2Result.contentHash, hashA)
+    const p2Match3 = p2Result.matches.find((item) =>
+      item.email.ref.endsWith('/3'),
+    )
+    assert.equal(p2Match3?.match, 'path+hash')
+    assert.equal(p2Match3?.savedPath, p2)
+    const p2Match1 = p2Result.matches.find((item) =>
+      item.email.ref.endsWith('/1'),
+    )
+    assert.equal(p2Match1?.match, 'hash')
+    assert.equal(p2Match1?.savedPath, p1)
+    assert.equal(p2Match1?.verified, true)
+
+    // 可读的旧数据没有哈希：无法确认内容，路径命中也不返回。
+    const legacyResult = await transport.locateSavedFile(legacyFile)
+    assert.equal(legacyResult.contentHash, sha256Hex('legacy-bytes'))
+    assert.deepEqual(legacyResult.matches, [])
+
+    // 文件内容变为 B：路径命中的旧哈希行 7 丢弃，哈希命中的 8/9 保留。
+    const changedResult = await transport.locateSavedFile(changedFile)
+    assert.equal(changedResult.contentHash, hashB)
+    const changedByUid = new Map(
+      changedResult.matches.map((item) => [
+        item.email.ref.split('/').pop(),
+        item,
+      ]),
+    )
+    assert.equal(changedByUid.has('7'), false)
+    assert.equal(changedByUid.get('8')?.match, 'path+hash')
+    assert.equal(changedByUid.get('8')?.savedPath, changedFile)
+    const match9 = changedByUid.get('9')
+    assert.equal(match9?.match, 'hash')
+    assert.equal(match9?.verified, true)
+    assert.equal(match9?.savedPath, otherPath)
+    // 原路径 p1 与内容 B 无关，但行 2 记录的内容哈希是 B，属于跨路径 hash 命中。
+    assert.equal(changedByUid.get('2')?.match, 'hash')
+    assert.equal(changedByUid.get('2')?.savedPath, p1)
+
+    // 文件不存在：无法计算哈希，按路径命中兜底且标记未校验。
+    const missingResult = await transport.locateSavedFile(missingPath)
+    assert.equal(missingResult.contentHash, null)
+    assert.equal(missingResult.matches.length, 1)
+    assert.equal(missingResult.matches[0]?.match, 'path')
+    assert.equal(missingResult.matches[0]?.verified, false)
+    assert.equal(missingResult.matches[0]?.savedPath, missingPath)
+    assert.equal(missingResult.matches[0]?.contentSha256, undefined)
+
+    const missingHashResult = await transport.locateSavedFile(missingWithHash)
+    assert.equal(missingHashResult.contentHash, null)
+    assert.equal(missingHashResult.matches[0]?.match, 'path')
+    assert.equal(missingHashResult.matches[0]?.verified, false)
+    assert.equal(missingHashResult.matches[0]?.contentSha256, hashS)
+
+    // 非普通文件（目录）同样走路径兜底。
+    const dirResult = await transport.locateSavedFile(dirPath)
+    assert.equal(dirResult.contentHash, null)
+    assert.equal(dirResult.matches.length, 1)
+    assert.equal(dirResult.matches[0]?.match, 'path')
+    assert.equal(dirResult.matches[0]?.verified, false)
+    assert.equal(dirResult.matches[0]?.savedPath, dirPath)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('保存记录写入失败只记日志，不影响文件落盘', async () => {
+  const summary = summaryOf({
+    uid: 14,
+    hasAttachment: true,
+    attachments: [
+      {
+        part: '3',
+        filename: '报告.txt',
+        contentType: 'text/plain',
+        size: Buffer.byteLength('保存内容'),
+        encoding: 'base64',
+        disposition: 'attachment',
+        isInline: false,
+      },
+    ],
+  })
+  const root = await mkdtemp(join(tmpdir(), 'email-save-log-'))
+  const attachmentDir = join(root, 'downloads')
+  const expected = join(attachmentDir, '报告.txt')
+  try {
+    const { client, transport, seedTask, store, logs } = setup(summary, undefined, {
+      attachmentDir,
+    })
+    await seedTask
+    client.parts.set('3', Buffer.from('保存内容'))
+    store.setAttachmentSaved = async () => {
+      throw new Error('资源表不可写')
+    }
+    const { ctx } = fetchContextOf()
+    const result = await transport.fetchAttachments(
+      messageRef('acc-1', 'INBOX', 14),
+      '3',
+      ctx,
+    )
+    assert.equal(result.attachments[0]?.error, undefined)
+    assert.equal(result.attachments[0]?.ref, pathToFileURL(expected).href)
+    assert.equal(await readFile(expected, 'utf8'), '保存内容')
+    assert.ok(
+      logs.some((line) => line.includes('附件保存路径写入失败')),
+      '应记录保存路径写入失败日志',
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })
