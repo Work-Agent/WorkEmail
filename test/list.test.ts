@@ -137,6 +137,7 @@ test('每个账号一个收件箱根节点：未读计数、排序、meta.ref', 
   assert.equal(root.title, '工作 · 收件箱')
   assert.equal(root.subtitle, 'me@example.com')
   assert.equal(root.badge, '1/2')
+  assert.equal(root.meta?.['pluginId'], 'email')
   assert.deepEqual(
     root.children?.map((item) => item.title),
     ['(无主题)', '未读邮件'],

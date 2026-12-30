@@ -77,3 +77,31 @@ test('页面星标命令按宿主命令契约传 refs 字符串', async () => {
     delete globals.window
   }
 })
+
+test('页面全部已读命令传账号与文件夹并返回剩余未读', async () => {
+  const calls: unknown[][] = []
+  const globals = globalThis as unknown as { window?: unknown }
+  globals.window = {
+    workStudio: {
+      command: async (...args: unknown[]) => {
+        calls.push(args)
+        return { ok: true, data: { marked: 3, remaining: 1 } }
+      },
+    },
+  }
+  try {
+    const result = await mailApi.markAllRead({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 3, remaining: 1 })
+    assert.deepEqual(calls[0], [
+      'email',
+      'email',
+      'mail.markAllRead',
+      { accountId: 'acc-1', folder: 'INBOX' },
+    ])
+  } finally {
+    delete globals.window
+  }
+})

@@ -6,6 +6,7 @@
 
 import type { PluginPageOpenInput } from '@work-studio/sdk'
 import { randomBytes, randomUUID } from 'node:crypto'
+import type { ImapFlow } from 'imapflow'
 import { createWriteStream } from 'node:fs'
 import {
   lstat,
@@ -119,6 +120,7 @@ export const EMAIL_COMMANDS = {
   'mail.attachmentDir.get': { summary: '读取附件下载目录设置' },
   'mail.attachmentDir.save': { summary: '保存附件下载目录设置' },
   'mail.markRead': { summary: '标记已读/未读' },
+  'mail.markAllRead': { summary: '全部标为已读' },
   'mail.markFlagged': { summary: '给邮件加星标或取消星标' },
   'mail.move': { summary: '移动邮件' },
   'mail.delete': { summary: '删除邮件' },
@@ -173,6 +175,8 @@ export type EmailPageApi = Record<
 >
 
 const MAX_BATCH_REFS = 500
+/** 全部标已读的单批 UID 数：控制单条 STORE 命令行长度。 */
+const MARK_ALL_READ_BATCH = 500
 const MAX_SEARCH_TEXT = 500
 /** 预览图硬上限：超过只允许保存，不返回 data URL。 */
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024
@@ -670,6 +674,103 @@ export function createEmailPageApi(
       await setFlag(deps, targets, '\\Seen', read ? 'add' : 'remove')
       notifyMessagesChanged(deps, targets)
       return { updated: targets.length }
+    },
+
+    /**
+     * 将整个文件夹的未读邮件标为已读：
+     * 1. 重新 SELECT 刷新选中邮箱视图，SEARCH UNSEEN 取未读 UID；
+     * 2. 分批 UID STORE +FLAGS (\Seen)，单批失败不中断，连续执行全部批次；
+     * 3. 全部批次结束后复查一次 SEARCH UNSEEN；
+     * 4. 读取服务器文件夹未读数（LIST-STATUS，与「刷新文件夹」同一接口）：
+     *    SEARCH 看不到未读但服务器仍报未读（其他客户端刚改未读、服务器索引
+     *    尚未同步）且本次没有标成任何邮件时，保留服务器计数，不误清零；
+     * 5. 用复查后的未读集合校准本地已读状态（UIDVALIDITY 一致时）；
+     * 6. 写入文件夹未读数并通知列表。
+     * 搜索/复查失败时抛出错误，不改本地数据库。
+     */
+    'mail.markAllRead': async (input) => {
+      const raw = objectOf(input)
+      const accountId = requireAccount(deps.engine, raw['accountId'])
+      const folder = folderOf(raw['folder'], 'INBOX')
+      const connection = await deps.engine.connection(accountId)
+      if (!connection) throw new Error('邮件账号不可用')
+      const localFolder = await deps.store.getFolder(accountId, folder)
+      const result = await connection.withMailbox(
+        folder,
+        async (client) => {
+          // 重新 SELECT 强制刷新选中邮箱视图：长时间复用的连接在其他客户端
+          // 修改 \Seen 后，服务器可能仍返回旧的选中快照，导致 SEARCH UNSEEN
+          // 与 FETCH FLAGS 看不到刚改成未读的邮件（LIST-STATUS 却是新值）。
+          const mailbox = await client.mailboxOpen(folder, { readOnly: false })
+          if (!mailbox) throw new Error(`无法打开邮箱：${folder}`)
+          const uidValidity = Number(mailbox.uidValidity)
+          if (!Number.isSafeInteger(uidValidity) || uidValidity <= 0) {
+            throw new Error(`邮箱 ${folder} 未返回有效的 UIDVALIDITY`)
+          }
+          const unseenBefore = await searchUnseenUids(client, folder)
+          const stored = await markUidsSeen(client, unseenBefore)
+          const unseenAfter = await searchUnseenUids(client, folder)
+          return { uidValidity, unseenBefore, unseenAfter, stored }
+        },
+        { readOnly: false },
+      )
+
+      // 复查 SEARCH 与服务器文件夹计数（与「刷新文件夹」同一接口）可能不一致：
+      // 部分服务商（如阿里企业邮）在其他客户端改未读后，SEARCH UNSEEN 要过
+      // 一段时间才能看到新未读，而 LIST-STATUS 已更新。此时不猜具体 UID，
+      // 也不把未读清零，保留服务器计数交给前端提示稍后再试。
+      const remainingUids = result.unseenAfter
+      const candidates = new Set(result.unseenBefore)
+      const serverUnseen = await readFolderUnseen(deps, connection, folder)
+
+      let remaining: number
+      if (remainingUids.length > 0) {
+        remaining = remainingUids.length
+      } else if (
+        serverUnseen !== null &&
+        serverUnseen > 0 &&
+        candidates.size === 0
+      ) {
+        // SEARCH 看不到未读但服务器计数仍报未读（本次没有标记任何邮件，
+        // 说明不是 STORE 后的过期计数）：保留服务器计数，不把未读清零。
+        remaining = serverUnseen
+      } else {
+        remaining = 0
+      }
+
+      deps.log(
+        `全部已读（${folder}）：SEARCH 未读 ${formatUidList(result.unseenBefore)}，` +
+          `STORE ${result.stored.batches} 批（失败 ${result.stored.failed}），` +
+          `复查 SEARCH ${formatUidList(result.unseenAfter)}，` +
+          `LIST-STATUS 未读 ${serverUnseen ?? '未知'}，` +
+          `最终剩余 ${remaining}`,
+      )
+
+      // 本地索引重建前（UIDVALIDITY 不一致）不盲改已有行，留给后续同步处理。
+      if (
+        localFolder &&
+        localFolder.uidValidity !== 0 &&
+        localFolder.uidValidity !== result.uidValidity
+      ) {
+        deps.log(`邮箱 UIDVALIDITY 已变化，跳过本地已读状态同步：${folder}`)
+      } else {
+        await deps.store.syncReadState(accountId, folder, remainingUids)
+      }
+      // 未读数以核对后的服务器未读数为准，不再用选中邮箱上的 STATUS（STORE
+      // 后立即 STATUS 在部分服务商返回过期值）。标记已读不改变总数，
+      // total_count 保持原值。
+      if (localFolder) {
+        await deps.store.setFolderCounts(accountId, folder, {
+          totalCount: localFolder.totalCount,
+          unreadCount: remaining,
+        })
+      }
+      deps.notifyListChanged?.({ reason: 'messages', accountId })
+      const remainingSet = new Set(remainingUids)
+      const marked = [...candidates].filter(
+        (uid) => !remainingSet.has(uid),
+      ).length
+      return { marked, remaining }
     },
 
     'mail.markFlagged': async (input) => {
@@ -1916,6 +2017,88 @@ function notifyMessagesChanged(
     reason: 'messages',
     ...(accountId ? { accountId } : {}),
   })
+}
+
+/** 查询文件夹全部未读邮件的 UID；SEARCH 未返回列表时抛错。 */
+async function searchUnseenUids(
+  client: ImapFlow,
+  folder: string,
+): Promise<number[]> {
+  const result = await client.search({ seen: false }, { uid: true })
+  if (!Array.isArray(result)) {
+    throw new Error(`邮箱 ${folder} 的未读 SEARCH 未返回 UID 列表`)
+  }
+  return [
+    ...new Set(
+      result.filter(
+        (uid): uid is number =>
+          typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0,
+      ),
+    ),
+  ].sort((a, b) => a - b)
+}
+
+/** 日志用的 UID 列表摘要：最多列前 10 个，其余标注总数。 */
+function formatUidList(uids: number[]): string {
+  if (uids.length === 0) return '0 封'
+  const head = uids.slice(0, 10).join(',')
+  return uids.length > 10
+    ? `${uids.length} 封[${head}…]`
+    : `${uids.length} 封[${head}]`
+}
+
+/**
+ * 分批把指定 UID 标为已读；单批返回 false 不中断，剩余未读由复查兜底。
+ * 返回批次数与失败批次数，仅用于诊断日志。
+ */
+async function markUidsSeen(
+  client: ImapFlow,
+  uids: number[],
+): Promise<{ batches: number; failed: number }> {
+  let batches = 0
+  let failed = 0
+  for (let start = 0; start < uids.length; start += MARK_ALL_READ_BATCH) {
+    const range = uids.slice(start, start + MARK_ALL_READ_BATCH).join(',')
+    batches += 1
+    if (
+      (await client.messageFlagsAdd(range, ['\\Seen'], { uid: true })) ===
+      false
+    ) {
+      failed += 1
+    }
+  }
+  return { batches, failed }
+}
+
+/**
+ * 用 LIST-STATUS 读取服务器上文件夹的未读数（与「刷新文件夹」同一接口）。
+ * 读不到或失败返回 null，由调用方退回 SEARCH 结果。
+ */
+async function readFolderUnseen(
+  deps: EmailPageApiDeps,
+  connection: ImapConnection,
+  folder: string,
+): Promise<number | null> {
+  try {
+    const entries = await connection.run((client) =>
+      client.list({ statusQuery: { messages: true, unseen: true } }),
+    )
+    const target = entries.find(
+      (entry) =>
+        entry.path === folder ||
+        (folder.toUpperCase() === 'INBOX' &&
+          entry.path.toUpperCase() === 'INBOX'),
+    )
+    const unseen = target?.status?.unseen
+    return typeof unseen === 'number' && Number.isFinite(unseen)
+      ? unseen
+      : null
+  } catch (error) {
+    deps.log(
+      `全部已读读取文件夹计数失败（${folder}）：${describeError(error)}`,
+    )
+    return null
+  }
 }
 
 async function setFlag(

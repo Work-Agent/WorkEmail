@@ -87,6 +87,7 @@ export function App(): JSX.Element {
   const [hasAttachments, setHasAttachments] = useState(false)
   const [searchNonce, setSearchNonce] = useState(0)
   const [syncingIds, setSyncingIds] = useState<string[]>([])
+  const [markingAllRead, setMarkingAllRead] = useState(false)
 
   // 手动正文同步：任务按账号持有；当前文件夹的进度由 accountId+folder 派生。
   const [bodySyncs, setBodySyncs] = useState<BodySyncProgress[]>([])
@@ -797,6 +798,51 @@ export function App(): JSX.Element {
     }
   }
 
+  /** 将当前收件箱的全部未读邮件标为已读；有剩余时询问是否重试。 */
+  async function markAllInboxRead(): Promise<void> {
+    if (!accountId || markingAllRead) return
+    const targetAccountId = accountId
+    const targetFolder = folder
+    setMarkingAllRead(true)
+    try {
+      let result = await mailApi.markAllRead({
+        accountId: targetAccountId,
+        folder: targetFolder,
+      })
+      // 剩余未读统一询问用户是否重试，不区分新到邮件与未改成功的邮件；
+      // 本次一封都没标成说明重试也不会前进，直接提示剩余数量，避免无限确认框。
+      while (result.remaining > 0 && result.marked > 0) {
+        const retry = window.confirm(
+          `还有 ${result.remaining} 封未读未能标记为已读，是否再试一次？`,
+        )
+        if (!retry) break
+        result = await mailApi.markAllRead({
+          accountId: targetAccountId,
+          folder: targetFolder,
+        })
+      }
+      if (result.remaining === 0) {
+        showNotice(
+          'ok',
+          result.marked > 0
+            ? `已将 ${result.marked} 封邮件标为已读`
+            : '没有未读邮件',
+        )
+      } else {
+        showNotice(
+          'warning',
+          `还有 ${result.remaining} 封未读未能标记为已读，请稍后再试`,
+        )
+      }
+      await loadState()
+      await loadListRef.current()
+    } catch (cause) {
+      showNotice('error', `全部标为已读失败：${describeError(cause)}`)
+    } finally {
+      setMarkingAllRead(false)
+    }
+  }
+
   async function toggleRead(item: MailSummary): Promise<void> {
     const read = item.unread
     setItems((current) =>
@@ -1266,6 +1312,8 @@ export function App(): JSX.Element {
             hasAttachments={hasAttachments}
             hasMore={hasMore}
             syncing={syncing.includes(accountId)}
+            showMarkAllRead={folder.toUpperCase() === 'INBOX'}
+            markingAllRead={markingAllRead}
             bodySync={bodySync}
             bodyPlan={bodyPlan}
             bodyPlanLoading={bodyPlanLoading}
@@ -1279,6 +1327,7 @@ export function App(): JSX.Element {
             onSearch={submitSearch}
             onClearSearch={clearSearch}
             onRefresh={() => void syncCurrentFolder()}
+            onMarkAllRead={() => void markAllInboxRead()}
             onPlanBodies={() => void refreshBodyPlan()}
             onSyncBodies={(scope) => void startBodySync(scope)}
             onCancelBodySync={() => void cancelBodySync()}

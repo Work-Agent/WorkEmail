@@ -207,6 +207,54 @@ test('updateFlags 同步 unread 与文件夹计数，列表投影正确', async 
   })
 })
 
+test('syncReadState 按未读集合批量校准已读状态，保留其他 flags 且不改计数', async () => {
+  await withStore(async ({ store }) => {
+    await store.syncAccounts([accountOf()])
+    await store.applyFolderSync(
+      batchOf('acc-1', 'INBOX', [
+        rowOf(1, { flags: ['\\Flagged'] }),
+        rowOf(2, { flags: ['\\Seen'] }),
+        rowOf(3),
+      ]),
+    )
+    assert.equal((await store.getFolder('acc-1', 'INBOX'))?.unreadCount, 2)
+
+    // 复查结果为 UID 2 未读：UID 1、3 置已读，UID 2 改回未读但保留其他 flags。
+    await store.updateFlags(refOf(2), ['\\Seen', '\\Answered'])
+    // 模拟服务器全量计数（本地只同步窗口时行数可能小于总数）。
+    await store.setFolderCounts('acc-1', 'INBOX', {
+      totalCount: 100,
+      unreadCount: 2,
+    })
+    const changed = await store.syncReadState('acc-1', 'INBOX', [2])
+    assert.equal(changed, 3)
+    const row1 = await store.getMessage(refOf(1))
+    assert.equal(row1?.unread, false)
+    assert.deepEqual(row1?.flags, ['\\Flagged', '\\Seen'])
+    const row2 = await store.getMessage(refOf(2))
+    assert.equal(row2?.unread, true)
+    assert.deepEqual(row2?.flags, ['\\Answered'])
+    const row3 = await store.getMessage(refOf(3))
+    assert.equal(row3?.unread, false)
+    assert.deepEqual(row3?.flags, ['\\Seen'])
+    // 文件夹计数不与本地缓存行比较，保持服务器值不变，由调用方按复查结果写入。
+    const folder = await store.getFolder('acc-1', 'INBOX')
+    assert.equal(folder?.unreadCount, 2)
+    assert.equal(folder?.totalCount, 100)
+
+    // 状态完全一致时不产生变化。
+    const again = await store.syncReadState('acc-1', 'INBOX', [2])
+    assert.equal(again, 0)
+
+    // 软删行不参与校准。
+    await store.removeMessages([refOf(3)], 'soft')
+    await store.syncReadState('acc-1', 'INBOX', [1, 2, 3])
+    const deleted = await store.getDeletedMessage(refOf(3))
+    assert.ok(deleted?.flags.includes('\\Seen'))
+    assert.equal(deleted?.unread, false)
+  })
+})
+
 test('软删只写 deleted_at；expunge 级联附件并清理计数', async () => {
   await withStore(async ({ store }) => {
     await store.syncAccounts([accountOf()])

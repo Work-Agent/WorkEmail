@@ -241,6 +241,17 @@ export interface MailStore {
   upsertMessages(rows: MessageRow[]): Promise<void>
 
   updateFlags(ref: MailRef, flags: string[], modseq?: number): Promise<void>
+  /**
+   * 按服务器复查得到的未读 UID 集合批量校准文件夹已读状态：
+   * 集合内的有效行置未读、其余有效行置已读；只改 \Seen 位并保留其他
+   * flags。不改文件夹计数（未读数以服务器 SEARCH 结果为准，由调用方
+   * 写入）。返回实际改动的行数。
+   */
+  syncReadState(
+    accountId: string,
+    folder: string,
+    unreadUids: number[],
+  ): Promise<number>
   getMessage(ref: MailRef): Promise<MessageRow | null>
   /** 删除失败后仍保留 deleted_at 的行；重试删除需要读取。 */
   getDeletedMessage(ref: MailRef): Promise<MessageRow | null>

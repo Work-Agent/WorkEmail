@@ -112,6 +112,8 @@ export function createEmailResourceGroup(
                 accountId: account.id,
                 folder: 'INBOX',
                 type: 'email-account',
+                // 宿主按 pluginId 把「打开」路由到邮件插件设置页（与插件列表一致）。
+                pluginId: 'email',
               },
               // 空收件箱保留账号节点，但不可展开、不可点击打开。
               ...(children.length

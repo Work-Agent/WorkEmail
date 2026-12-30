@@ -141,6 +141,16 @@ export const mailApi = {
     return pluginCall('mail.markRead', { refs, read })
   },
 
+  markAllRead(input: {
+    accountId: string
+    folder: string
+  }): Promise<{ marked: number; remaining: number }> {
+    return pluginCall<{ marked: number; remaining: number }>(
+      'mail.markAllRead',
+      input,
+    )
+  },
+
   markFlagged(refs: string[], flagged: boolean): Promise<unknown> {
     // 命令契约的 refs 是逗号分隔字符串（助手 CLI 同款入口），
     // 命令层会拆分并校验数量，再交给 page-api 按数组处理。

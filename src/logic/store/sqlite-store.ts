@@ -205,6 +205,18 @@ export class SqliteMailStore implements SqliteExecutor {
     })
   }
 
+  syncReadState(
+    accountId: string,
+    folder: string,
+    unreadUids: number[],
+  ): Promise<number> {
+    return this.request<number>('syncReadState', {
+      accountId,
+      folder,
+      unreadUids,
+    })
+  }
+
   getMessage(ref: MailRef): Promise<MessageRow | null> {
     return this.request<MessageRow | null>('getMessage', ref)
   }
@@ -678,6 +690,7 @@ export class SqliteMailStore implements SqliteExecutor {
       case 'upsertMessages':
       case 'syncAccounts':
       case 'updateFlags':
+      case 'syncReadState':
       case 'removeMessages':
       case 'resetFolder':
       case 'removeAccount':

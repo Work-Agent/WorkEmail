@@ -320,22 +320,9 @@ export class EmailTransport implements ResourceAdapter {
       root: 'email://',
       label: '邮件',
       summary:
-        '只读。结构：账号 → 文件夹 → 邮件。账号 id 是内部 UUID，' +
-        '必须先 ls(email://) 获取；文件夹 ref 由 ls(email://<account>) 获取；' +
-        '本地草稿是独立的 email://drafts 目录（全部账号汇总，不带账号层级），' +
-        'ls 列出草稿，read email://drafts/<id> 返回正文纯文本、内嵌图与附件引用；' +
-        '删除本地草稿用 email.drafts.delete，不用 mail.delete；' +
-        'grep 范围由 ref 决定：根=全部账号，账号=单账号，文件夹=单文件夹；' +
-        'read 单封返回纯文本、附件元数据与可读附件的 file:// 引用。' +
-        '带 ref 的附件可直接 read；不确定本地是否已保存时先用 ' +
-        'email.attachment.locate（只读、免授权、不下载）查看 saved/ref；' +
-        '确认没有可读副本再调用 email.attachment.fetch（参数 ref、part），' +
-        '拿到返回的 ref 后再 read。' +
-        '用户给出本地保存的图片/附件路径时，可用 email.saved.locate 按路径与文件内容 SHA-256 反查来源邮件。' +
-        '下载会保存到用户的附件下载目录；未设置时保存在当前工作区的 ' +
-        `${DEFAULT_ATTACHMENT_DIR} 目录。docx/pptx 的资源 read 直接返回内容；` +
-        'pdf/xlsx 只返回元数据，需要再调用 pdf.read / xlsx.read。' +
-        'inline 内嵌图不参与下载。',
+        '只读。结构：email:// → 账号 → 文件夹 → 邮件，用 ls 逐级获取 ref；' +
+        '本地草稿在独立的 email://drafts（汇总全部账号，无账号层级）。' +
+        '附件、搜索、草稿与删除等操作见 email skill。',
       examples: [
         'ls email://',
         'ls email://<account>',

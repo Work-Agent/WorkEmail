@@ -9,6 +9,7 @@ import {
   Forward,
   Loader2,
   Mail,
+  MailCheck,
   MailOpen,
   Paperclip,
   RefreshCw,
@@ -51,6 +52,10 @@ interface MessageListProps {
   /** 本地还有分页，或服务器上还有更早的邮件可补。 */
   hasMore: boolean
   syncing: boolean
+  /** 是否显示「全部已读」按钮（仅收件箱）。 */
+  showMarkAllRead: boolean
+  /** 「全部已读」执行中。 */
+  markingAllRead: boolean
   /** 当前文件夹进行中的正文同步；其他文件夹的任务不在这里显示。 */
   bodySync: BodySyncProgress | null
   bodyPlan: BodySyncPlan | null
@@ -59,6 +64,7 @@ interface MessageListProps {
   onSearch(query: string, filters: SearchFilters): void
   onClearSearch(): void
   onRefresh(): void
+  onMarkAllRead(): void
   onPlanBodies(): void
   onSyncBodies(scope: BodySyncScope): void
   onCancelBodySync(): void
@@ -85,6 +91,8 @@ export function MessageList({
   hasAttachments,
   hasMore,
   syncing,
+  showMarkAllRead,
+  markingAllRead,
   bodySync,
   bodyPlan,
   bodyPlanLoading,
@@ -92,6 +100,7 @@ export function MessageList({
   onSearch,
   onClearSearch,
   onRefresh,
+  onMarkAllRead,
   onPlanBodies,
   onSyncBodies,
   onCancelBodySync,
@@ -258,6 +267,22 @@ export function MessageList({
             >
               <Download size={14} />
               正文
+            </button>
+          )}
+          {showMarkAllRead && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              title="将收件箱的全部未读邮件标为已读"
+              onClick={onMarkAllRead}
+              disabled={markingAllRead || syncing}
+            >
+              {markingAllRead ? (
+                <Loader2 size={14} className="spin" />
+              ) : (
+                <MailCheck size={14} />
+              )}
+              {markingAllRead ? '标记中' : '全部已读'}
             </button>
           )}
           <button

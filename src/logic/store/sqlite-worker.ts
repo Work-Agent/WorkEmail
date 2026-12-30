@@ -53,6 +53,7 @@ export type WorkerOp =
   | 'applyFolderSync'
   | 'upsertMessages'
   | 'updateFlags'
+  | 'syncReadState'
   | 'getMessage'
   | 'getDeletedMessage'
   | 'listMessages'
@@ -939,6 +940,14 @@ function dispatch(message: WorkerRequest): unknown {
           ref: MailRef
           flags: string[]
           modseq?: number
+        },
+      )
+    case 'syncReadState':
+      return syncReadState(
+        message.payload as {
+          accountId: string
+          folder: string
+          unreadUids: number[]
         },
       )
     case 'getMessage':
@@ -2609,6 +2618,58 @@ function updateFlags(input: {
     }
   })
   return null
+}
+
+/**
+ * 一次性按未读 UID 集合校准文件夹的已读状态：集合内为未读，其余为
+ * 已读。只增删 \Seen 位并保留其他 flags；软删行不动。
+ */
+function syncReadState(input: {
+  accountId: string
+  folder: string
+  unreadUids: number[]
+}): number {
+  const conn = database()
+  const unread = new Set(
+    input.unreadUids.filter(
+      (uid): uid is number =>
+        typeof uid === 'number' && Number.isSafeInteger(uid) && uid > 0,
+    ),
+  )
+  let changed = 0
+  transaction(() => {
+    const rows = conn
+      .prepare(
+        `SELECT uid, flags FROM messages
+         WHERE account_id = ? AND folder = ? AND deleted_at IS NULL`,
+      )
+      .all(input.accountId, input.folder) as Array<Record<string, unknown>>
+    const update = conn.prepare(
+      `UPDATE messages SET flags = ?, unread = ?, updated_at = ?
+       WHERE account_id = ? AND folder = ? AND uid = ? AND deleted_at IS NULL`,
+    )
+    const now = Date.now()
+    for (const row of rows) {
+      const uid = Number(row['uid'])
+      const flags = flagsOf(row['flags'])
+      const shouldUnread = unread.has(uid)
+      const hasSeen = flags.includes('\\Seen')
+      if (shouldUnread === !hasSeen) continue
+      const next = shouldUnread
+        ? flags.filter((flag) => flag !== '\\Seen')
+        : normalizeFlags([...flags, '\\Seen'])
+      update.run(
+        JSON.stringify(next),
+        shouldUnread ? 1 : 0,
+        now,
+        input.accountId,
+        input.folder,
+        uid,
+      )
+      changed += 1
+    }
+  })
+  return changed
 }
 
 function removeMessages(input: {

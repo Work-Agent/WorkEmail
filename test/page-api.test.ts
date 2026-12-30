@@ -62,12 +62,52 @@ class FakeClient {
   downloadBytes: Buffer = Buffer.from('attachment-bytes')
   /** fetchOne 返回的是 IMAP 原始编码字节（base64 文本），不是解码后的图。 */
   fetchBytes: Buffer = Buffer.from(PNG_BASE64)
+  /** withMailbox 打开后的邮箱信息；测试可改 uidValidity 模拟重建。 */
+  mailbox: { uidValidity: number } = { uidValidity: 100 }
+  /** 服务器未读 UID 集合；+FLAGS (\Seen) 后移除成功标记的 UID。 */
+  unseenUids: number[] = []
+  /** 这些 UID 的已读标记始终不生效（模拟单批失败或操作期间新到）。 */
+  readonly stickyUnseen = new Set<number>()
+  /** 按调用顺序覆盖 search 返回值；用完后回落到 unseenUids。 */
+  readonly searchOverrides: Array<number[] | false> = []
+  readonly searchCalls: Array<{
+    query: Record<string, unknown>
+    uid: boolean
+  }> = []
+  mailboxOpens = 0
+
+  async mailboxOpen(
+    _path: string,
+    _options?: { readOnly?: boolean },
+  ): Promise<{ uidValidity: number }> {
+    this.mailboxOpens += 1
+    return this.mailbox
+  }
+
+  async search(
+    query: Record<string, unknown>,
+    options: { uid?: boolean } = {},
+  ): Promise<number[] | false> {
+    this.searchCalls.push({ query, uid: options.uid === true })
+    const override = this.searchOverrides.shift()
+    if (override !== undefined) return override
+    if (query['seen'] === false) {
+      return [...this.unseenUids].sort((left, right) => left - right)
+    }
+    return []
+  }
 
   async messageFlagsAdd(
     range: string,
     flags: string[],
   ): Promise<boolean> {
     this.flagsAdds.push({ range, flags })
+    if (flags.includes('\\Seen')) {
+      const marked = new Set(range.split(',').map(Number))
+      const keep = (uid: number): boolean =>
+        !marked.has(uid) || this.stickyUnseen.has(uid)
+      this.unseenUids = this.unseenUids.filter(keep)
+    }
     return true
   }
 
@@ -701,6 +741,315 @@ test('mail.markRead 后用服务器 STATUS 校准文件夹计数', async () => {
     const folder = await harness.store.getFolder('acc-1', 'INBOX')
     assert.equal(folder?.totalCount, 900)
     assert.equal(folder?.unreadCount, 716)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead 分批标已读并按复查结果一次性同步本地已读状态', async () => {
+  const changes: EmailListChangedEvent[] = []
+  const inbox = folderState('INBOX')
+  inbox.totalCount = 900
+  inbox.unreadCount = 500
+  const harness = await setup({
+    folders: [inbox, folderState('Sent')],
+    rows: [
+      // 本地未读，服务器未读：本次标记成功。
+      summaryOf({ uid: 1, flags: ['\\Flagged'] }),
+      // 本地已读：保持已读。
+      summaryOf({ uid: 2, flags: ['\\Seen'] }),
+      // 本地未读但服务器早已已读：按复查结果校准为已读。
+      summaryOf({ uid: 3 }),
+      // 本地未读，服务器未读：本次标记成功。
+      summaryOf({ uid: 4 }),
+      // 其他文件夹的同 UID 行不受影响。
+      summaryOf({ uid: 1, folder: 'Sent' }),
+    ],
+    onListChanged: (event) => changes.push(event),
+  })
+  try {
+    harness.connection.client.unseenUids = [4, 1]
+    const result = await harness.api['mail.markAllRead']!({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 2, remaining: 0 })
+    // 开头一次未读查询 + 全部批次后一次复查。
+    assert.deepEqual(harness.connection.client.searchCalls, [
+      { query: { seen: false }, uid: true },
+      { query: { seen: false }, uid: true },
+    ])
+    assert.deepEqual(harness.connection.client.flagsAdds, [
+      { range: '1,4', flags: ['\\Seen'] },
+    ])
+    assert.equal(
+      harness.connection.mailboxes[0]?.readOnly,
+      false,
+      '写操作应以读写方式打开邮箱',
+    )
+
+    const row1 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row1?.unread, false)
+    assert.deepEqual(row1?.flags, ['\\Flagged', '\\Seen'])
+    const row2 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 2,
+    })
+    assert.equal(row2?.unread, false)
+    const row3 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 3,
+    })
+    assert.equal(row3?.unread, false)
+    assert.ok(row3?.flags.includes('\\Seen'))
+    const row4 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 4,
+    })
+    assert.equal(row4?.unread, false)
+    const sentRow = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'Sent',
+      uid: 1,
+    })
+    assert.equal(sentRow?.unread, true)
+    assert.deepEqual(changes, [{ reason: 'messages', accountId: 'acc-1' }])
+
+    // 未读数以复查 SEARCH 的空结果为准清零，totalCount 保持原值；
+    // FakeConnection 默认 STATUS 仍报 unseen 1（模拟 STORE 后的过期旧值），不得覆盖。
+    const folder = await harness.store.getFolder('acc-1', 'INBOX')
+    assert.equal(folder?.totalCount, 900)
+    assert.equal(folder?.unreadCount, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead 未读超过 500 封时分批执行，全部完成后才复查', async () => {
+  const harness = await setup({ folders: [folderState('INBOX')] })
+  try {
+    harness.connection.client.unseenUids = Array.from(
+      { length: 1001 },
+      (_, index) => index + 1,
+    )
+    const result = await harness.api['mail.markAllRead']!({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 1001, remaining: 0 })
+    const adds = harness.connection.client.flagsAdds
+    assert.equal(adds.length, 3)
+    const batches = adds.map((item) => item.range.split(','))
+    assert.deepEqual(
+      batches.map((uids) => uids.length),
+      [500, 500, 1],
+    )
+    assert.equal(batches[0]![0], '1')
+    assert.equal(batches[0]![499], '500')
+    assert.equal(batches[1]![0], '501')
+    assert.equal(batches[1]![499], '1000')
+    assert.equal(batches[2]![0], '1001')
+    // 只在全部批次完成后复查一次。
+    assert.equal(harness.connection.client.searchCalls.length, 2)
+    // 本地窗口行也按复查结果（全部已读）同步。
+    const row = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row?.unread, false)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead 以复查结果为准：剩余未读保留在本地并计入 remaining', async () => {
+  const changes: EmailListChangedEvent[] = []
+  const inbox = folderState('INBOX')
+  inbox.totalCount = 3
+  inbox.unreadCount = 3
+  const harness = await setup({
+    folders: [inbox],
+    rows: [
+      summaryOf({ uid: 1 }),
+      // 本地已读但服务器复查仍排在未读集合中：按复查结果改回未读。
+      summaryOf({ uid: 2, flags: ['\\Seen'] }),
+      // 本地未读但服务器早已已读：按复查结果校准为已读。
+      summaryOf({ uid: 3 }),
+    ],
+    onListChanged: (event) => changes.push(event),
+  })
+  try {
+    harness.connection.client.unseenUids = [1, 2, 3]
+    // UID 2 的标记不生效：模拟单批失败或操作期间状态变化。
+    harness.connection.client.stickyUnseen.add(2)
+    const result = await harness.api['mail.markAllRead']!({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 2, remaining: 1 })
+    const row1 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row1?.unread, false)
+    const row2 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 2,
+    })
+    assert.equal(row2?.unread, true)
+    assert.ok(!row2?.flags.includes('\\Seen'))
+    const row3 = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 3,
+    })
+    assert.equal(row3?.unread, false)
+    assert.deepEqual(changes, [{ reason: 'messages', accountId: 'acc-1' }])
+    // 文件夹未读数取复查结果的未读封数（1），totalCount 保持原值。
+    const folder = await harness.store.getFolder('acc-1', 'INBOX')
+    assert.equal(folder?.totalCount, 3)
+    assert.equal(folder?.unreadCount, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead SEARCH 看不到未读但服务器计数非零时保留服务器计数', async () => {
+  const changes: EmailListChangedEvent[] = []
+  const inbox = folderState('INBOX')
+  inbox.totalCount = 1710
+  inbox.unreadCount = 2
+  const harness = await setup({
+    folders: [inbox],
+    rows: [summaryOf({ uid: 1, flags: ['\\Seen'] })],
+    onListChanged: (event) => changes.push(event),
+  })
+  try {
+    // 官方客户端刚改未读：SEARCH 尚未同步返回 0，LIST-STATUS 已报 2。
+    harness.connection.client.unseenUids = []
+    harness.connection.listEntries[0]!.status = {
+      messages: 1710,
+      unseen: 2,
+      uidValidity: 100n,
+      uidNext: 8,
+    }
+    const result = await harness.api['mail.markAllRead']!({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 0, remaining: 2 })
+    assert.equal(harness.connection.client.flagsAdds.length, 0)
+    // 不把服务器未读数 2 覆盖成 0。
+    const folder = await harness.store.getFolder('acc-1', 'INBOX')
+    assert.equal(folder?.totalCount, 1710)
+    assert.equal(folder?.unreadCount, 2)
+    assert.deepEqual(changes, [{ reason: 'messages', accountId: 'acc-1' }])
+    assert.ok(
+      harness.logs.some(
+        (line) =>
+          line.includes('SEARCH 未读 0 封') &&
+          line.includes('LIST-STATUS 未读 2') &&
+          line.includes('最终剩余 2'),
+      ),
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead 复查失败时报错且不改动本地数据库', async () => {
+  const changes: EmailListChangedEvent[] = []
+  const harness = await setup({
+    folders: [folderState('INBOX')],
+    onListChanged: (event) => changes.push(event),
+  })
+  try {
+    // 首次 SEARCH 成功，全部批次后的复查返回 false。
+    harness.connection.client.searchOverrides.push([1], false)
+    await assert.rejects(
+      async () =>
+        harness.api['mail.markAllRead']!({
+          accountId: 'acc-1',
+          folder: 'INBOX',
+        }),
+      /未读 SEARCH 未返回 UID 列表/,
+    )
+    assert.equal(harness.connection.client.flagsAdds.length, 1)
+    const row = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row?.unread, true)
+    assert.deepEqual(changes, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead 首次未读查询失败时不执行标记也不动本地', async () => {
+  const harness = await setup({ folders: [folderState('INBOX')] })
+  try {
+    harness.connection.client.searchOverrides.push(false)
+    await assert.rejects(
+      async () =>
+        harness.api['mail.markAllRead']!({
+          accountId: 'acc-1',
+          folder: 'INBOX',
+        }),
+      /未读 SEARCH 未返回 UID 列表/,
+    )
+    assert.equal(harness.connection.client.flagsAdds.length, 0)
+    const row = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row?.unread, true)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('mail.markAllRead UIDVALIDITY 变化时跳过本地同步但仍刷新计数', async () => {
+  const inbox = folderState('INBOX')
+  inbox.totalCount = 1710
+  inbox.unreadCount = 500
+  const harness = await setup({
+    folders: [inbox],
+    rows: [summaryOf({ uid: 1 })],
+  })
+  try {
+    harness.connection.client.mailbox = { uidValidity: 200 }
+    harness.connection.client.unseenUids = [1]
+    const result = await harness.api['mail.markAllRead']!({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+    })
+    assert.deepEqual(result, { marked: 1, remaining: 0 })
+    const row = await harness.store.getMessage({
+      accountId: 'acc-1',
+      folder: 'INBOX',
+      uid: 1,
+    })
+    assert.equal(row?.unread, true)
+    assert.ok(
+      harness.logs.some((line) => line.includes('UIDVALIDITY 已变化')),
+    )
+    // 本地行未改，但 folders 未读数仍按服务器复查结果（已清零）刷新。
+    const folder = await harness.store.getFolder('acc-1', 'INBOX')
+    assert.equal(folder?.totalCount, 1710)
+    assert.equal(folder?.unreadCount, 0)
   } finally {
     await cleanup(harness)
   }

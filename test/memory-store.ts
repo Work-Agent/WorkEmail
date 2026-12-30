@@ -156,6 +156,34 @@ export class MemoryStore implements MailStore, BodyCacheLike {
     this.recount(ref.accountId, ref.folder)
   }
 
+  async syncReadState(
+    accountId: string,
+    folder: string,
+    unreadUids: number[],
+  ): Promise<number> {
+    const unread = new Set(unreadUids)
+    let changed = 0
+    for (const row of this.rows.values()) {
+      if (
+        row.accountId !== accountId ||
+        row.folder !== folder ||
+        row.deletedAt !== undefined
+      ) {
+        continue
+      }
+      const shouldUnread = unread.has(row.uid)
+      const hasSeen = row.flags.includes('\\Seen')
+      if (shouldUnread === !hasSeen) continue
+      row.flags = shouldUnread
+        ? row.flags.filter((flag) => flag !== '\\Seen')
+        : [...new Set([...row.flags, '\\Seen'])].sort()
+      row.unread = shouldUnread
+      changed += 1
+    }
+    // 不改 folders 计数：未读数以服务器复查结果为准，由调用方写入。
+    return changed
+  }
+
   async getMessage(ref: MailRef): Promise<MessageRow | null> {
     const row = this.rows.get(refKey(ref))
     return row && row.deletedAt === undefined ? { ...row } : null
